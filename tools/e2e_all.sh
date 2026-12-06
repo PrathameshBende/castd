@@ -21,10 +21,12 @@ declare -A SCENARIOS=(
   [settings-window]="PREFS=1"
   [screenshot-record]="RECORD=1"
   [delay]="DELAY=1 MODE=720p30 DURATION=30"
+  [delay-controlling]="DELAY=1 CONTROL=adb MODE=720p30 DURATION=30"
 )
 ORDER=(cast-1080p60 cast-640x480 decline phone-gives-up radio-off-on wifi-stack tablet
        lpcm-audio control-uibc control-adb control-adb-over-uibc
-       trusted-phones settings-window screenshot-record delay)
+       trusted-phones settings-window screenshot-record delay
+       delay-controlling)
 (($#)) && ORDER=("$@")
 results=()
 if python3 -m pytest -q "$REPO/tests" > "$OUT/unit.txt" 2>&1; then
@@ -39,7 +41,7 @@ for name in "${ORDER[@]}"; do
   status=$?
   secs=$(( $(date +%s) - start ))
   extra=""
-  [[ $name == delay ]] && extra=" — $(grep -iE "median" "$OUT/$name.txt" | tail -1)"
+  [[ $name == delay* ]] && extra=" — $(grep -iE "median" "$OUT/$name.txt" | tail -1)"
   if ((status == 0)); then
     results+=("PASS  $name (${secs}s)$extra")
   else

@@ -135,7 +135,15 @@ def frame_to_display(x, y, frame, display):
 
 def parse_display_size(text):
     """Current (rotated) screen size from `dumpsys window displays` ("cur=2712x1220")
-    or `wm size` ("Override size" wins over "Physical size")."""
+    or `wm size` ("Override size" wins over "Physical size").
+
+    Only the built-in screen (display 0) counts: while casting, some phones list
+    another display too (a Xiaomi Pad 6 showed 1920x1080 beside its 2880x1800
+    screen), and taps sized for it land in the wrong place."""
+    sections = re.split(r"(?=Display: mDisplayId=)", text)
+    main = [sec for sec in sections if re.match(r"Display: mDisplayId=0\b", sec)]
+    if main:
+        text = main[0]
     m = re.search(r"\bcur=(\d+)x(\d+)", text)
     if m:
         return int(m.group(1)), int(m.group(2))
@@ -238,7 +246,12 @@ class Adb:
             time.sleep(self.RETRY)
 
     def _start(self, serial):
-        self.display = parse_display_size(self._adb("shell", "dumpsys window displays")) \
+        displays = self._adb("shell", "dumpsys window displays")
+        listed = re.findall(r"mDisplayId=(\d+).*?\bcur=(\d+x\d+)", displays, re.S)
+        if len(listed) > 1:
+            self.log("phone control: the phone lists displays "
+                     + ", ".join(f"{i}: {size}" for i, size in listed) + "; using 0")
+        self.display = parse_display_size(displays) \
             or parse_display_size(self._adb("shell", "wm size"))
         if not self.display:
             self.log(f"phone control: could not read the screen size of {serial}")

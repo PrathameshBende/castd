@@ -161,7 +161,9 @@ if [[ "${WIFI:-}" == fake ]]; then
   source "$REPO/tools/e2e_wifi_scenarios.sh"   # real daemon + dummy Wi-Fi stack
 fi
 
-ctlenv=()  # CONTROL=adb: a fake phone behind adb (tools/fakeadb/adb)
+# Never the real adb: a phone plugged into this PC would get the test's taps.
+# CONTROL=adb: a fake phone behind adb (tools/fakeadb/adb); otherwise no phones.
+ctlenv=(PATH="$REPO/tools/noadb:$PATH")
 [[ "${CONTROL:-}" == adb ]] && ctlenv=(PATH="$REPO/tools/fakeadb:$PATH" CASTD_FAKE_ADB_LOG="$OUT/adb.log")
 env "${ctlenv[@]}" CASTD_MUTE=1 WAYLAND_DISPLAY="$DISPLAY_NAME" GDK_BACKEND=wayland PYTHONUNBUFFERED=1 \
   python3 "$REPO/castd-daemon.py" --dev --rtp-port "$RTP_PORT" > "$OUT/daemon.log" 2>&1 & pids+=($!)

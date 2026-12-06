@@ -53,6 +53,9 @@ def test_adb_mapping_and_parsing():
     assert control.frame_to_display(960, 20, (1920, 1080), (2712, 1220)) is None
     assert control.frame_to_display(0, 540, (1920, 1080), (2712, 1220)) == (0, 610)
     assert control.parse_display_size("init=1220x2712 440dpi cur=2712x1220 app=") == (2712, 1220)
+    casting = ("Display: mDisplayId=2\n    init=1920x1080 320dpi cur=1920x1080 app=1920x1080\n"
+               "  Display: mDisplayId=0 (organized)\n    init=1800x2880 400dpi cur=2880x1800 app=")
+    assert control.parse_display_size(casting) == (2880, 1800)  # the built-in screen
     assert control.parse_display_size("Physical size: 1220x2712\nOverride size: 1080x2400") \
         == (1080, 2400)
     assert control.input_text_arg("it's 50% ok") == "'it'\"'\"'s%s50\\%%sok'"

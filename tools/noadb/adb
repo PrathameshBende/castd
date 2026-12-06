@@ -1,0 +1,8 @@
+#!/bin/sh
+# adb with no phones attached, for castd's tests that aren't about USB debugging:
+# keeps them away from a real phone that happens to be plugged in.
+case "$1" in
+  devices) echo "List of devices attached"; echo ;;
+  connect) echo "failed to connect to '$2'"; exit 1 ;;
+  *) echo "adb: no devices (castd test stub)" >&2; exit 1 ;;
+esac

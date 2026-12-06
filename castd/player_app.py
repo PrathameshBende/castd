@@ -18,6 +18,7 @@ import argparse
 import os
 import signal
 import sys
+import time
 
 import gi
 
@@ -41,6 +42,11 @@ except (ImportError, ValueError):
     UnixInputStream = Gio.UnixInputStream
 
 VIDEO_DECODERS = ("nvh264dec", "vah264dec", "avdec_h264", "openh264dec")
+# Show each frame as soon as it is decoded: by default NVDEC holds a few frames back
+# for smoother pipelining.
+DECODER_OPTIONS = {"nvh264dec": "max-display-delay=0"}
+FOCUS_CLICK_S = 0.3      # a click this soon after the window came to the front only focuses it
+LOW_DELAY_SLACK_MS = 40  # see PlayerApp.update_low_delay
 AUDIO_DECODERS = ("fdkaacdec", "avdec_aac", "faad")
 # tsdemux names Wi-Fi Display LPCM (stream type 0x83) audio/x-private2-lpcm
 LPCM_CAPS = ("audio/x-private2-lpcm", "audio/x-private-ts-lpcm", "audio/x-private1-lpcm",
@@ -92,7 +98,7 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"
         # Branches are linked to the demuxer by caps in on_demux_pad (below), not
         # with "demux. !": the demuxer creates its pads in stream order, so a
         # plain "demux." sometimes wired the audio pad into the video branch.
-        f"queue name=vqueue max-size-buffers=0 max-size-time=0 ! h264parse ! {vdec} "
+        f"queue name=vqueue max-size-buffers=0 max-size-time=0 ! h264parse ! {vdec} {DECODER_OPTIONS.get(vdec, '')} "
         f"! {convert} name=vtail "
     )
     if adec:
@@ -227,6 +233,9 @@ class PlayerApp(Gtk.Application):
         GLib.timeout_add(500, self._watch_control)
         self._watch_stdin()
         win.connect("close-request", self.on_close)
+        self._activated_at = 0.0
+        win.connect("notify::is-active", lambda w, _p: w.is_active()
+                    and setattr(self, "_activated_at", time.monotonic()))
 
         try:
             self.pipeline, vdec = build_pipeline(self.args.port, self.args.latency, sink,
@@ -346,6 +355,7 @@ class PlayerApp(Gtk.Application):
         ctl = self.ctl()
         if ctl is not self.control_shown:
             self.control_shown = ctl
+            self.update_low_delay()
             if ctl:
                 extra = "" if isinstance(ctl, control.Uibc) else ", middle-click: Home"
                 plog(f"phone control active ({ctl.label})")
@@ -436,8 +446,16 @@ class PlayerApp(Gtk.Application):
             return None
         return (min(max(round(vx), 0), vw - 1), min(max(round(vy), 0), vh - 1))
 
+    def focus_click(self):
+        """True for the click that brings the window to the front: it is meant for
+        the PC, not a tap on the phone."""
+        return (not self.window.is_active()
+                or time.monotonic() - self._activated_at < FOCUS_CLICK_S)
+
     def on_drag_begin(self, _gesture, x, y):
         self._drag_start = None
+        if self.focus_click():
+            return
         ctl = self.ctl()
         point = self.to_video(x, y) if ctl else None
         if point:
@@ -456,7 +474,7 @@ class PlayerApp(Gtk.Application):
             self._drag_start = None
 
     def on_button(self, gesture, _n, _x, _y):
-        ctl = self.ctl()
+        ctl = None if self.focus_click() else self.ctl()
         button = gesture.get_current_button()
         if ctl and button == Gdk.BUTTON_SECONDARY:
             ctl.back()
@@ -555,15 +573,45 @@ class PlayerApp(Gtk.Application):
         print("castd-player: stats: " + "; ".join(parts), flush=True)
         return True
 
+    def update_low_delay(self):
+        """While the phone is being controlled, show the picture as soon as it can be
+        shown instead of holding it back to match the sound.
+
+        In sync, every frame waits for the whole pipeline latency, most of which is
+        there for audio (the demuxer's allowance and the sound card's buffer): on a
+        Xiaomi Pad 6 your tap showed on the tablet well before it showed here.
+        Frames keep LOW_DELAY_SLACK_MS of it for decoding and Wi-Fi hiccups; the
+        sound then trails the picture by the rest."""
+        sink = getattr(self, "video_sink", None)
+        latency = getattr(self, "_last_latency", None)
+        if not sink or latency is None:
+            return
+        ahead = max(0, latency - LOW_DELAY_SLACK_MS) if self.ctl() else 0
+        if ahead != getattr(self, "_video_ahead", 0):
+            self._video_ahead = ahead
+            sink.set_property("ts-offset", -ahead * Gst.MSECOND)
+            state = f"on: picture shown {ahead} ms ahead of the sound" if ahead else "off"
+            print(f"castd-player: low delay {state}", flush=True)
+
     def report_latency(self):
         if not self.pipeline:
             return False
         q = Gst.Query.new_latency()
         if self.pipeline.query(q):
             ms = q.parse_latency()[1] // Gst.MSECOND
+            parts = []  # what each sink is fed with: the largest sets the pipeline's
+            for name in ("videosink", "asink"):
+                el = self.pipeline.get_by_name(name)
+                peer = el.get_static_pad("sink").get_peer() if el else None
+                bq = Gst.Query.new_latency()
+                if peer and peer.query(bq):
+                    parts.append(f"{'video' if name == 'videosink' else 'audio'} "
+                                 f"{bq.parse_latency()[1] // Gst.MSECOND} ms upstream")
             if ms != getattr(self, "_last_latency", None):
                 self._last_latency = ms
-                print(f"castd-player: pipeline latency {ms} ms", flush=True)
+                extra = f" ({', '.join(parts)})" if parts else ""
+                print(f"castd-player: pipeline latency {ms} ms{extra}", flush=True)
+                self.update_low_delay()
         return False
 
     def on_message(self, _bus, msg):

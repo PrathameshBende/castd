@@ -14,6 +14,8 @@ adb_on() { grep -q "phone control: via USB debugging (FAKE0001, screen 1220x2712
 wait_for 8 adb_on || fail "no fallback to USB debugging (daemon.log)"
 active() { grep -q "phone control active (USB debugging)" "$OUT/daemon.log"; }
 wait_for 3 active || fail "the window did not switch control on"
+low() { grep -q "low delay on: picture shown [1-9][0-9]* ms ahead of the sound" "$OUT/daemon.log"; }
+wait_for 5 low || fail "no low-delay picture while controlling"
 grep -q "call: connect 127.0.0.1:5555" "$OUT/adb.log" || fail "did not try adb over the phone's address"
 echo "phone control: no Miracast input, using USB debugging (fake phone)"
 
