@@ -7,16 +7,16 @@ Keys: F11 / double-click toggle fullscreen, Esc leaves fullscreen, Ctrl+Q or
 closing the window ends the session. Exit code 0 = closed by the user,
 2 = playback error.
 
-Phone control (--uibc IP:PORT, or "uibc IP:PORT" / "uibc off" lines on stdin from
-the daemon): clicks and drags become taps and swipes, the wheel scrolls, typing
-goes to the phone. Then only F11 (fullscreen) and Ctrl+Q stay local.
+Phone control (castd/control.py): over Miracast input with --uibc IP:PORT (or
+"uibc IP:PORT" / "uibc off" lines on stdin from the daemon), else, with
+--control, over USB debugging (adb). Clicks and drags become taps and swipes,
+right-click is Back, middle-click Home, the wheel scrolls, typing goes to the
+phone. Then only F11 (fullscreen) and Ctrl+Q stay local.
 """
 import argparse
 import os
 import signal
-import socket
 import sys
-import threading
 
 import gi
 
@@ -25,7 +25,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gst, Gtk  # noqa: E402
 
-from . import wfd  # noqa: E402
+from . import control, wfd  # noqa: E402
 
 try:  # GLib >= 2.82 moved this; the old name still works but warns
     from gi.repository import GLibUnix  # noqa: E402
@@ -45,6 +45,8 @@ AUDIO_DECODERS = ("fdkaacdec", "avdec_aac", "faad")
 CSS = b"""
 window.castd-player { background: black; }
 .castd-hint { color: #bbbbbb; font-size: 15px; }
+.castd-status { color: white; background: rgba(0,0,0,0.7); border-radius: 8px;
+                padding: 6px 12px; margin: 16px; font-size: 13px; }
 """
 
 
@@ -132,68 +134,14 @@ def on_demux_pad(_demux, pad, branches):
         print(f"castd-player: could not link {kind}: {result.value_nick}", flush=True)
 
 
-# Keys without a character that UIBC carries as ASCII control codes
-CONTROL_KEYS = {Gdk.KEY_BackSpace: 0x08, Gdk.KEY_Tab: 0x09, Gdk.KEY_Return: 0x0D,
-                Gdk.KEY_KP_Enter: 0x0D, Gdk.KEY_Escape: 0x1B, Gdk.KEY_Delete: 0x7F}
-
-
-class PhoneControl:
-    """TCP connection to the phone's UIBC port; input packets go out on it."""
-
-    def __init__(self):
-        self.sock = None
-        self.target = None
-        self.sent = 0
-
-    @property
-    def active(self):
-        return self.sock is not None
-
-    def connect(self, target):
-        self.close()
-        self.target = target
-        if target:
-            threading.Thread(target=self._connect, args=(target,), daemon=True).start()
-
-    def _connect(self, target):
-        try:
-            sock = socket.create_connection(target, timeout=5)
-        except OSError as e:
-            print(f"castd-player: phone control: could not connect to "
-                  f"{target[0]}:{target[1]}: {e}", flush=True)
-            return
-        if self.target != target:  # switched off meanwhile
-            sock.close()
-            return
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(1)
-        self.sock = sock
-        print(f"castd-player: phone control: connected to {target[0]}:{target[1]}", flush=True)
-
-    def send(self, packet):
-        if not self.sock:
-            return
-        try:
-            self.sock.sendall(packet)
-            self.sent += 1
-        except OSError as e:
-            print(f"castd-player: phone control lost: {e}", flush=True)
-            self.close()
-
-    def close(self):
-        self.target = None
-        if self.sock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
-
-
 def parse_target(text):
     """'192.168.49.1:7239' -> ('192.168.49.1', 7239); 'off' or '' -> None."""
     host, _, port = (text or "").strip().rpartition(":")
     return (host, int(port)) if host and port.isdigit() else None
+
+
+def plog(msg):
+    print(f"castd-player: {msg}", flush=True)
 
 
 class PlayerApp(Gtk.Application):
@@ -205,8 +153,9 @@ class PlayerApp(Gtk.Application):
         self.pipeline = None
         self.window = None
         self.video_sink = None
-        self.control = PhoneControl()
-        self.keys_down = {}  # keycode -> UIBC code sent on press, for the matching release
+        self.control = None      # a castd.control backend, or None
+        self.control_shown = None
+        self.keys_down = {}      # keycode -> (char, name) sent on press, for the release
 
     def do_activate(self):
         provider = Gtk.CssProvider()
@@ -236,7 +185,11 @@ class PlayerApp(Gtk.Application):
         self.hint = Gtk.Label(label=f"Waiting for video from {self.args.title}…")
         self.hint.add_css_class("castd-hint")
         self.hint.set_can_target(False)  # clicks go through to the picture
+        self.status = Gtk.Label(halign=Gtk.Align.CENTER, valign=Gtk.Align.END, visible=False,
+                                can_target=False)
+        self.status.add_css_class("castd-status")
         overlay.add_overlay(self.hint)
+        overlay.add_overlay(self.status)
         win.set_child(overlay)
         self.window = win
 
@@ -245,11 +198,12 @@ class PlayerApp(Gtk.Application):
         keys.connect("key-released", self.on_key_released)
         win.add_controller(keys)
         clicks = Gtk.GestureClick()
-        clicks.connect("pressed", lambda g, n, x, y: n == 2 and not self.control.active
+        clicks.connect("pressed", lambda g, n, x, y: n == 2 and not self.ctl()
                        and self.toggle_fullscreen())
         win.add_controller(clicks)
         self._add_control_handlers(picture)
-        self.control.connect(parse_target(self.args.uibc))
+        self.set_control(parse_target(self.args.uibc))
+        GLib.timeout_add(500, self._watch_control)
         self._watch_stdin()
         win.connect("close-request", self.on_close)
 
@@ -295,12 +249,18 @@ class PlayerApp(Gtk.Application):
             self.window.fullscreen()
 
     def on_key(self, _ctl, keyval, keycode, state):
-        if self.control.active and keyval != Gdk.KEY_F11 and not (
-                keyval == Gdk.KEY_q and state & Gdk.ModifierType.CONTROL_MASK):
-            code = CONTROL_KEYS.get(keyval) or Gdk.keyval_to_unicode(keyval)
-            if code:
-                self.keys_down[keycode] = code
-                self.control.send(wfd.uibc_key(wfd.UIBC_KEY_DOWN, code))
+        ctl = self.ctl()
+        local = keyval == Gdk.KEY_F11 or (keyval == Gdk.KEY_q
+                                          and state & Gdk.ModifierType.CONTROL_MASK)
+        if ctl and not local:
+            if state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK
+                        | Gdk.ModifierType.SUPER_MASK):
+                return True  # no shortcuts on the phone side; don't type the letter
+            name = Gdk.keyval_name(keyval)
+            u = Gdk.keyval_to_unicode(keyval)
+            char = chr(u) if u >= 0x20 and u != 0x7F else None
+            if ctl.key(True, char=char, name=name):
+                self.keys_down[keycode] = (char, name)
                 return True
             return False
         if keyval in (Gdk.KEY_F11, Gdk.KEY_f):
@@ -314,28 +274,84 @@ class PlayerApp(Gtk.Application):
         return True
 
     def on_key_released(self, _ctl, _keyval, keycode, _state):
-        code = self.keys_down.pop(keycode, None)
-        if code:
-            self.control.send(wfd.uibc_key(wfd.UIBC_KEY_UP, code))
+        sent = self.keys_down.pop(keycode, None)
+        if sent and self.ctl():
+            self.ctl().key(False, char=sent[0], name=sent[1])
 
-    # ---- phone control (UIBC) --------------------------------------------------------
+    # ---- phone control -----------------------------------------------------------------
+    def ctl(self):
+        """The control backend if it is ready to send input, else None."""
+        return self.control if self.control and self.control.active else None
+
+    def set_control(self, uibc_target):
+        """Miracast input if the phone offered it, else USB debugging (with --control)."""
+        old = self.control
+        if uibc_target:
+            if isinstance(old, control.Uibc) and old.target == uibc_target:
+                return
+            self.control = control.Uibc(uibc_target, log=plog)
+        elif self.args.control:
+            if isinstance(old, control.Adb):
+                return
+            self.control = control.Adb(title=self.args.title, phone_ip=self.args.phone_ip,
+                                       log=plog)
+        else:
+            self.control = None
+        if old:
+            old.close()
+
+    def _watch_control(self):
+        """Show a short note in the window when control starts working."""
+        if not self.pipeline:
+            return False
+        ctl = self.ctl()
+        if ctl is not self.control_shown:
+            self.control_shown = ctl
+            if ctl:
+                extra = "" if isinstance(ctl, control.Uibc) else ", middle-click: Home"
+                plog(f"phone control active ({ctl.label})")
+                self.show_status(f"Controlling the phone ({ctl.label}) · "
+                                 f"right-click: Back{extra} · F11: fullscreen")
+        return True
+
+    def show_status(self, text, seconds=5):
+        self.status.set_label(text)
+        self.status.set_visible(True)
+        if getattr(self, "_status_timer", None):
+            GLib.source_remove(self._status_timer)
+
+        def hide():
+            self._status_timer = None
+            self.status.set_visible(False)
+            return False
+        self._status_timer = GLib.timeout_add_seconds(seconds, hide)
+
     def _add_control_handlers(self, widget):
         drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)  # mouse and touchscreen
         drag.connect("drag-begin", self.on_drag_begin)
-        drag.connect("drag-update", lambda g, dx, dy: self.on_drag(wfd.UIBC_MOVE, dx, dy))
-        drag.connect("drag-end", lambda g, dx, dy: self.on_drag(wfd.UIBC_UP, dx, dy))
+        drag.connect("drag-update", lambda g, dx, dy: self.on_drag(False, dx, dy))
+        drag.connect("drag-end", lambda g, dx, dy: self.on_drag(True, dx, dy))
         widget.add_controller(drag)
+        buttons = Gtk.GestureClick(button=0)  # right: Back, middle: Home
+        buttons.connect("pressed", self.on_button)
+        widget.add_controller(buttons)
         scroll = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES
                                            | Gtk.EventControllerScrollFlags.DISCRETE)
         scroll.connect("scroll", self.on_scroll)
         widget.add_controller(scroll)
+        motion = Gtk.EventControllerMotion()  # where the wheel scrolls
+        motion.connect("motion", lambda c, x, y: setattr(self, "_pointer", (x, y)))
+        widget.add_controller(motion)
         self._drag_start = None
+
+    def video_size(self):
+        paintable = self.picture.get_paintable()
+        return paintable.get_intrinsic_width(), paintable.get_intrinsic_height()
 
     def to_video(self, x, y, clamp=False):
         """Window point -> pixel in the phone's video frame, or None outside it
         (the picture is letterboxed to keep the aspect ratio)."""
-        paintable = self.picture.get_paintable()
-        vw, vh = paintable.get_intrinsic_width(), paintable.get_intrinsic_height()
+        vw, vh = self.video_size()
         w, h = self.picture.get_width(), self.picture.get_height()
         if vw <= 0 or vh <= 0 or w <= 0 or h <= 0:
             return None
@@ -348,29 +364,39 @@ class PlayerApp(Gtk.Application):
 
     def on_drag_begin(self, _gesture, x, y):
         self._drag_start = None
-        if not self.control.active:
-            return
-        point = self.to_video(x, y)
+        ctl = self.ctl()
+        point = self.to_video(x, y) if ctl else None
         if point:
-            self._drag_start = (x, y)
-            self.control.send(wfd.uibc_pointer(wfd.UIBC_DOWN, *point))
+            ctl.set_frame(*self.video_size())
+            if ctl.press(*point) is not False:
+                self._drag_start = (x, y)
 
-    def on_drag(self, kind, dx, dy):
-        if not (self._drag_start and self.control.active):
+    def on_drag(self, end, dx, dy):
+        ctl = self.ctl()
+        if not (self._drag_start and ctl):
             return
         point = self.to_video(self._drag_start[0] + dx, self._drag_start[1] + dy, clamp=True)
         if point:
-            self.control.send(wfd.uibc_pointer(kind, *point))
-        if kind == wfd.UIBC_UP:
+            (ctl.release if end else ctl.move)(*point)
+        if end:
             self._drag_start = None
 
-    def on_scroll(self, _ctl, dx, dy):
-        if not self.control.active:
+    def on_button(self, gesture, _n, _x, _y):
+        ctl = self.ctl()
+        button = gesture.get_current_button()
+        if ctl and button == Gdk.BUTTON_SECONDARY:
+            ctl.back()
+        elif ctl and button == Gdk.BUTTON_MIDDLE:
+            ctl.home()
+
+    def on_scroll(self, ctl_, dx, dy):
+        ctl = self.ctl()
+        if not ctl:
             return False
-        if dy:
-            self.control.send(wfd.uibc_scroll(wfd.UIBC_VSCROLL, dy))
-        if dx:
-            self.control.send(wfd.uibc_scroll(wfd.UIBC_HSCROLL, dx))
+        x, y = getattr(self, "_pointer", (0, 0))
+        point = self.to_video(x, y, clamp=True) or (0, 0)
+        ctl.set_frame(*self.video_size())
+        ctl.scroll(*point, dx, dy)
         return True
 
     def _watch_stdin(self):
@@ -390,8 +416,8 @@ class PlayerApp(Gtk.Application):
             cmd, _, arg = line.strip().partition(" ")
             if cmd == "uibc":
                 target = parse_target(arg)
-                print(f"castd-player: phone control {'on' if target else 'off'}", flush=True)
-                self.control.connect(target)
+                plog(f"phone {'offers' if target else 'withdrew'} Miracast input")
+                self.set_control(target)
             s.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
 
@@ -448,8 +474,9 @@ class PlayerApp(Gtk.Application):
             parts.append(f"audio {a['in']} in, {a['n']} played, {a['late']} late, "
                          f"{a['overruns']} queue overruns, {margin}")
             a.update(n=0, late=0, overruns=0, min=None, max=None, **{"in": 0})  # per 10 s window
-        if self.control.target or self.control.sent:
-            parts.append(f"phone control: {self.control.sent} input events sent")
+        if self.control:
+            parts.append(f"phone control ({self.control.label}): "
+                         f"{self.control.sent} input events sent")
         print("castd-player: stats: " + "; ".join(parts), flush=True)
         return True
 
@@ -485,7 +512,8 @@ class PlayerApp(Gtk.Application):
             self.report_stats()  # the last window, also for sessions shorter than 10 s
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
-        self.control.close()
+        if self.control:
+            self.control.close()
         self.quit()
         return False
 
@@ -497,6 +525,9 @@ def main():
     ap.add_argument("--latency", type=int, default=80, help="jitter buffer in ms")
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--uibc", help="send input to the phone at IP:PORT (Miracast UIBC)")
+    ap.add_argument("--control", action="store_true",
+                    help="control the phone: Miracast input if offered, else USB debugging")
+    ap.add_argument("--phone-ip", help="phone address, to try adb over Wi-Fi (port 5555)")
     ap.add_argument("--no-gl", action="store_true", help="convert video on the CPU")
     ap.add_argument("--no-sync", action="store_true",
                     help="show frames as they arrive (lowest delay, audio not aligned)")

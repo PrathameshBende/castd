@@ -108,7 +108,7 @@ export default class CastdPreferences extends ExtensionPreferences {
 
         const controlRow = new Adw.SwitchRow({
             title: _('Control the phone from this PC (experimental)'),
-            subtitle: _('Click, drag, scroll and type in the mirroring window. Works only if the phone accepts Miracast input (UIBC); F11 and Ctrl+Q stay with the window.'),
+            subtitle: _('Click, drag, scroll and type in the mirroring window; right-click is Back. Uses Miracast input if the phone offers it, otherwise USB debugging (needs adb, see README).'),
         });
         settings.bind('phone-control', controlRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         playback.add(controlRow);

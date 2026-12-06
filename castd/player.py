@@ -12,9 +12,10 @@ class Player:
     negative = killed by us."""
 
     def __init__(self, title, on_exit, fullscreen=False, latency_ms=80, port=None, uibc=None,
-                 log=print):
+                 control=False, phone_ip=None, log=print):
         self.title, self.on_exit, self.log = title, on_exit, log
         self.port, self.uibc = port, uibc  # uibc: (ip, port) to send input to, or None
+        self.control, self.phone_ip = control, phone_ip
         self.fullscreen, self.latency_ms = fullscreen, latency_ms
         self.proc = None
         self.stopping = False
@@ -28,6 +29,10 @@ class Player:
             argv += ["--port", str(self.port)]
         if self.uibc:
             argv += ["--uibc", f"{self.uibc[0]}:{self.uibc[1]}"]
+        if self.control:
+            argv.append("--control")
+            if self.phone_ip:
+                argv += ["--phone-ip", self.phone_ip]
         launcher = Gio.SubprocessLauncher.new(
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE
             | Gio.SubprocessFlags.STDIN_PIPE)

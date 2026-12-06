@@ -42,3 +42,50 @@ def test_uibc_capability_parse():
         "input_category_list=GENERIC;generic_cap_list=SingleTouch;hidc_cap_list=none;port=7239")
     assert cap["port"] == 7239 and cap["generic"] == ["SingleTouch"]
     assert wfd.parse_uibc_capability(wfd.UIBC_SINK_CAPABILITY)["port"] is None
+
+
+def test_adb_mapping_and_parsing():
+    from castd import control
+    # portrait 1220x2712 phone pillarboxed in a 1280x720 frame: centre maps to centre
+    assert control.frame_to_display(640, 360, (1280, 720), (1220, 2712)) == (610, 1356)
+    assert control.frame_to_display(100, 360, (1280, 720), (1220, 2712)) is None  # black bar
+    # landscape 2712x1220 in 1920x1080: letterboxed top and bottom
+    assert control.frame_to_display(960, 20, (1920, 1080), (2712, 1220)) is None
+    assert control.frame_to_display(0, 540, (1920, 1080), (2712, 1220)) == (0, 610)
+    assert control.parse_display_size("init=1220x2712 440dpi cur=2712x1220 app=") == (2712, 1220)
+    assert control.parse_display_size("Physical size: 1220x2712\nOverride size: 1080x2400") \
+        == (1080, 2400)
+    assert control.input_text_arg("it's 50% ok") == "'it'\"'\"'s%s50\\%%sok'"
+
+
+def test_adb_backend_against_fake_adb(tmp_path, monkeypatch):
+    import os
+    import time
+    from castd import control
+    log = tmp_path / "adb.log"
+    monkeypatch.setenv("CASTD_FAKE_ADB_LOG", str(log))
+    adb = os.path.join(os.path.dirname(__file__), "..", "tools", "fakeadb", "adb")
+    msgs = []
+    c = control.Adb(title="Dummy Phone", phone_ip="192.168.49.1", log=msgs.append, adb=adb)
+    for _ in range(50):
+        if c.active:
+            break
+        time.sleep(0.1)
+    assert c.active, msgs
+    c.set_frame(1280, 720)
+    assert c.press(640, 360)
+    c.release(640, 360)                       # tap at the screen centre
+    c.press(640, 500); c.move(640, 400); c.release(640, 300)   # swipe up
+    c.key(True, char="h"); c.key(True, char=" "); c.key(True, char="i")
+    c.key(True, name="Return")                # flushes "h i" first
+    c.back()
+    c.scroll(640, 360, 0, 2)                  # 2 notches down -> one swipe up
+    time.sleep(0.4)
+    c.close()
+    time.sleep(0.3)
+    shell = [l[7:] for l in log.read_text().splitlines() if l.startswith("shell: ")]
+    assert shell[0] == "input tap 610 1356"
+    assert shell[1].startswith("input swipe 610 1883 610 1130 ")
+    assert shell[2:5] == ["input text h%si", "input keyevent 66", "input keyevent 4"]
+    assert shell[5] == "input swipe 610 1356 610 705 150"
+    assert "call: connect 192.168.49.1:5555" in log.read_text()

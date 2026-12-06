@@ -1,0 +1,50 @@
+# Sourced by tools/e2e_headless.sh when CONTROL=adb: the phone doesn't take
+# Miracast input, so castd controls it over USB debugging. tools/fakeadb/adb plays
+# a 1220x2712 phone and logs every `input` command; a synthetic mouse and keyboard
+# use the fullscreen window (1280x720 video 40 px below the top of 1280x800).
+
+grep -q "phone control (UIBC): the phone did not take it up" "$OUT/daemon.log" \
+  || fail "expected the phone to ignore the Miracast input offer"
+adb_on() { grep -q "phone control: via USB debugging (FAKE0001, screen 1220x2712)" "$OUT/daemon.log"; }
+wait_for 8 adb_on || fail "no fallback to USB debugging (daemon.log)"
+active() { grep -q "phone control active (USB debugging)" "$OUT/daemon.log"; }
+wait_for 3 active || fail "the window did not switch control on"
+grep -q "call: connect 127.0.0.1:5555" "$OUT/adb.log" || fail "did not try adb over the phone's address"
+echo "phone control: no Miracast input, using USB debugging (fake phone)"
+
+win="global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Dummy Phone')"
+shell_eval "E2EMain.overview.hide()" >/dev/null
+sleep 1
+shell_eval "(() => { const w = $win; w.make_fullscreen(); w.activate(global.get_current_time()); return 1; })()" >/dev/null
+sleep 1
+gdbus call --session --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot \
+  --method org.gnome.Shell.Screenshot.Screenshot false false "$OUT/control.png" >/dev/null || true
+inp() { shell_eval "E2EInput.$1" >/dev/null; sleep 0.15; }
+inp "move(1000, 600)"; inp "key(0xffe1)"; sleep 0.5      # warm up the virtual devices
+
+inp "move(640, 400)"; inp "button(true)"; inp "button(false)"            # tap the centre
+inp "move(640, 540)"; inp "button(true)"
+for y in 500 460 420 380 340; do inp "move(640, $y)"; done; inp "button(false)"  # swipe up
+inp "move(300, 400)"; inp "button(true)"; inp "button(false)"            # black bar
+inp "move(640, 400)"; inp "button(true, 3)"; inp "button(false, 3)"      # right: Back
+inp "button(true, 2)"; inp "button(false, 2)"                            # middle: Home
+inp "scroll(true)"; inp "scroll(true)"; sleep 0.6                        # wheel down x2
+for kv in 0x68 0x69; do inp "key($kv)"; done; inp "key(0xff0d)"          # h, i, Return
+touch "$OUT/adb.log.landscape"                                           # phone rotates
+rotated() { grep -q "phone screen now 2712x1220" "$OUT/daemon.log"; }
+wait_for 5 rotated || fail "rotation not noticed"
+inp "button(true)"; inp "button(false)"                                  # tap centre again
+sleep 1
+
+grep "^shell: " "$OUT/adb.log" | sed 's/^/    /'
+want=("input tap 610 1356" "input swipe 610 1883 610 1130 "
+      "input keyevent 4" "input keyevent 3" "input swipe 610 1356 610 705 150"
+      "input text h" "input text i" "input keyevent 66" "input tap 1356 610")
+got="$(grep "^shell: " "$OUT/adb.log" | sed 's/^shell: //')"
+i=0
+while IFS= read -r line; do
+  [[ $i -lt ${#want[@]} && "$line" == "${want[$i]}"* ]] && i=$((i + 1))
+done <<< "$got"
+[[ $i -eq ${#want[@]} ]] || fail "expected '${want[$i]}' (got the lines above)"
+[[ $(grep -c "^shell: " "$OUT/adb.log") -eq ${#want[@]} ]] || fail "extra commands (black-bar click?)"
+echo "phone control: taps, swipe, Back, Home, scroll, typing and rotation mapped to the phone's screen"

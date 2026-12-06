@@ -338,6 +338,8 @@ class Daemon:
                                  fullscreen=bool(self.config.get("start-fullscreen")),
                                  latency_ms=int(self.config.get("latency-ms")),
                                  port=self.rtp_port, uibc=info.get("uibc"),
+                                 control=bool(self.config.get("phone-control")),
+                                 phone_ip=self.session.source_ip if self.session else None,
                                  log=lambda m: log(m))
             self.player.start()
             started.set()

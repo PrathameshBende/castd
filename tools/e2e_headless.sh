@@ -15,7 +15,8 @@
 #   WIFI=fake tools/e2e_headless.sh             # real daemon vs. dummy Wi-Fi stack
 #   TABLET=1 MODE=1080p30 tools/e2e_headless.sh  # tablet profile (Xiaomi Pad 6, 16:10)
 #   MODE=720p30 DURATION=40 END=hangup tools/e2e_headless.sh
-#   CONTROL=1 tools/e2e_headless.sh             # phone control: click, drag, scroll, type
+#   CONTROL=1 tools/e2e_headless.sh             # phone control over Miracast input (UIBC)
+#   CONTROL=adb tools/e2e_headless.sh           # phone control over USB debugging (fake adb)
 #
 # Results (logs, screenshot) go to $OUT (default: a new temp dir).
 set -euo pipefail
@@ -52,7 +53,7 @@ export default class {
     const k = () => (kbd ??= seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE));
     globalThis.E2EInput = {
       move: (x, y) => p().notify_absolute_motion(t(), x, y),
-      button: down => p().notify_button(t(), Clutter.BUTTON_PRIMARY,
+      button: (down, b = Clutter.BUTTON_PRIMARY) => p().notify_button(t(), b,
         down ? Clutter.ButtonState.PRESSED : Clutter.ButtonState.RELEASED),
       scroll: down => p().notify_discrete_scroll(t(),
         down ? Clutter.ScrollDirection.DOWN : Clutter.ScrollDirection.UP, Clutter.ScrollSource.WHEEL),
@@ -89,7 +90,7 @@ trap cleanup EXIT
 gsettings set org.gnome.shell enabled-extensions "['castd-e2e@local', 'castd@local']"
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell.extensions.castd accept-mode ask
-[[ "${CONTROL:-}" == 1 ]] && gsettings set org.gnome.shell.extensions.castd phone-control true
+[[ -n "${CONTROL:-}" ]] && gsettings set org.gnome.shell.extensions.castd phone-control true
 if [[ "${DELAY:-}" == 1 ]]; then
   gsettings set org.gnome.shell.extensions.castd start-fullscreen true
   [[ -n "${LATENCY_MS:-}" ]] && gsettings set org.gnome.shell.extensions.castd latency-ms "$LATENCY_MS"
@@ -129,7 +130,9 @@ if [[ "${WIFI:-}" == fake ]]; then
   source "$REPO/tools/e2e_wifi_scenarios.sh"   # real daemon + dummy Wi-Fi stack
 fi
 
-CASTD_MUTE=1 WAYLAND_DISPLAY="$DISPLAY_NAME" GDK_BACKEND=wayland PYTHONUNBUFFERED=1 \
+ctlenv=()  # CONTROL=adb: a fake phone behind adb (tools/fakeadb/adb)
+[[ "${CONTROL:-}" == adb ]] && ctlenv=(PATH="$REPO/tools/fakeadb:$PATH" CASTD_FAKE_ADB_LOG="$OUT/adb.log")
+env "${ctlenv[@]}" CASTD_MUTE=1 WAYLAND_DISPLAY="$DISPLAY_NAME" GDK_BACKEND=wayland PYTHONUNBUFFERED=1 \
   python3 "$REPO/castd-daemon.py" --dev --rtp-port "$RTP_PORT" > "$OUT/daemon.log" 2>&1 & pids+=($!)
 wait_for 15 grep -q "prompter registered" "$OUT/daemon.log" \
   || fail "the extension did not register with castd (see daemon.log)"
@@ -140,6 +143,9 @@ giveup=(); [[ "$ANSWER" == none ]] && giveup=(--give-up-after 4)
 if [[ "${CONTROL:-}" == 1 ]]; then  # phone takes the input offer, switches it on 2 s in
   MODE=720p30; DURATION=$(( DURATION > 30 ? DURATION : 30 ))
   giveup+=(--uibc 17239 --uibc-enable-after 2)
+elif [[ "${CONTROL:-}" == adb ]]; then  # no Miracast input: castd falls back to adb
+  MODE=720p30; DURATION=$(( DURATION > 30 ? DURATION : 30 ))
+  giveup+=(--aspect 1220:2712)
 fi
 python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" "${giveup[@]}" \
   --duration "$DURATION" --end "$END" --keepalive 8 > "$OUT/phone.log" 2>&1 &
@@ -196,6 +202,8 @@ if [[ "${RADIO:-}" == 1 ]]; then
 fi
 if [[ "${CONTROL:-}" == 1 ]]; then
   source "$REPO/tools/e2e_control.sh"
+elif [[ "${CONTROL:-}" == adb ]]; then
+  source "$REPO/tools/e2e_control_adb.sh"
 fi
 if [[ "${DELAY:-}" == 1 ]]; then
   sleep 3

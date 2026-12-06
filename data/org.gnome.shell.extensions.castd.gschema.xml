@@ -33,7 +33,7 @@
     <key name="phone-control" type="b">
       <default>false</default>
       <summary>Control the phone from this PC (experimental)</summary>
-      <description>Offer the phone mouse, touch and keyboard input from the mirroring window (Miracast UIBC). Only works if the phone supports it. Applies from the next connection.</description>
+      <description>Mouse, touch and keyboard input from the mirroring window to the phone: over Miracast input (UIBC) if the phone offers it, otherwise over USB debugging (adb). Applies from the next connection.</description>
     </key>
   </schema>
 </schemalist>
