@@ -3,8 +3,13 @@
 # a 1220x2712 phone and logs every `input` command; a synthetic mouse and keyboard
 # use the fullscreen window (1280x720 video 40 px below the top of 1280x800).
 
-grep -q "phone control (UIBC): the phone did not take it up" "$OUT/daemon.log" \
-  || fail "expected the phone to ignore the Miracast input offer"
+if [[ "${UIBC_TOO:-}" == 1 ]]; then
+  uibc_on() { grep -q "phone control: connected to 127.0.0.1:17239" "$OUT/daemon.log"; }
+  wait_for 8 uibc_on || fail "expected the phone to take the Miracast input offer too"
+else
+  grep -q "phone control (UIBC): the phone did not take it up" "$OUT/daemon.log" \
+    || fail "expected the phone to ignore the Miracast input offer"
+fi
 adb_on() { grep -q "phone control: via USB debugging (FAKE0001, screen 1220x2712)" "$OUT/daemon.log"; }
 wait_for 8 adb_on || fail "no fallback to USB debugging (daemon.log)"
 active() { grep -q "phone control active (USB debugging)" "$OUT/daemon.log"; }
@@ -48,3 +53,7 @@ done <<< "$got"
 [[ $i -eq ${#want[@]} ]] || fail "expected '${want[$i]}' (got the lines above)"
 [[ $(grep -c "^shell: " "$OUT/adb.log") -eq ${#want[@]} ]] || fail "extra commands (black-bar click?)"
 echo "phone control: taps, swipe, Back, Home, scroll, typing and rotation mapped to the phone's screen"
+if [[ "${UIBC_TOO:-}" == 1 ]]; then
+  ! grep -qE "input: (touch|key|vertical|horizontal)" "$OUT/phone.log" || fail "input also went over Miracast input"
+  echo "phone control: USB debugging used although the phone took Miracast input too"
+fi

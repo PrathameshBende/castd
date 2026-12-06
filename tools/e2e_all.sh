@@ -16,13 +16,15 @@ declare -A SCENARIOS=(
   [lpcm-audio]="AUDIO=lpcm MODE=720p30 DURATION=10"
   [control-uibc]="CONTROL=1"
   [control-adb]="CONTROL=adb"
+  [control-adb-over-uibc]="CONTROL=adb UIBC_TOO=1"
   [trusted-phones]="TRUST=1"
   [settings-window]="PREFS=1"
   [screenshot-record]="RECORD=1"
   [delay]="DELAY=1 MODE=720p30 DURATION=30"
 )
 ORDER=(cast-1080p60 cast-640x480 decline phone-gives-up radio-off-on wifi-stack tablet
-       lpcm-audio control-uibc control-adb trusted-phones settings-window screenshot-record delay)
+       lpcm-audio control-uibc control-adb control-adb-over-uibc
+       trusted-phones settings-window screenshot-record delay)
 (($#)) && ORDER=("$@")
 results=()
 if python3 -m pytest -q "$REPO/tests" > "$OUT/unit.txt" 2>&1; then

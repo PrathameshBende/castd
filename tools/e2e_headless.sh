@@ -17,6 +17,7 @@
 #   MODE=720p30 DURATION=40 END=hangup tools/e2e_headless.sh
 #   CONTROL=1 tools/e2e_headless.sh             # phone control over Miracast input (UIBC)
 #   CONTROL=adb tools/e2e_headless.sh           # phone control over USB debugging (fake adb)
+#   CONTROL=adb UIBC_TOO=1 tools/e2e_headless.sh  # adb wins over Miracast input
 #   TRUST=1 tools/e2e_headless.sh               # trusted phones: Always Allow, lock screen
 #   PREFS=1 tools/e2e_headless.sh               # open the settings window, screenshot it
 #   RECORD=1 tools/e2e_headless.sh              # Ctrl+S screenshot, Ctrl+R recordings
@@ -203,6 +204,9 @@ elif [[ "${RECORD:-}" == 1 ]]; then
 elif [[ "${CONTROL:-}" == adb ]]; then  # no Miracast input: castd falls back to adb
   MODE=720p30; DURATION=$(( DURATION > 30 ? DURATION : 30 ))
   giveup+=(--aspect 1220:2712)
+  # UIBC_TOO=1: the phone also takes Miracast input (Xiaomi HyperOS takes it, then
+  # ignores it); with USB debugging set up, castd must still use adb
+  [[ "${UIBC_TOO:-}" == 1 ]] && giveup+=(--uibc 17239)
 fi
 python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" "${giveup[@]}" \
   --duration "$DURATION" --end "$END" --keepalive 8 > "$OUT/phone.log" 2>&1 &

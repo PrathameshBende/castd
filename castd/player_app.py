@@ -9,8 +9,8 @@ session. Exit code 0 = closed by the user,
 2 = playback error.
 
 Phone control (castd/control.py): over Miracast input with --uibc IP:PORT (or
-"uibc IP:PORT" / "uibc off" lines on stdin from the daemon), else, with
---control, over USB debugging (adb). Clicks and drags become taps and swipes,
+"uibc IP:PORT" / "uibc off" lines on stdin from the daemon) and, with
+--control, over USB debugging (adb), which wins once a device is ready. Clicks and drags become taps and swipes,
 right-click is Back, middle-click Home, the wheel scrolls, typing goes to the
 phone. Then only F11 (fullscreen) and Ctrl+Q stay local.
 """
@@ -170,7 +170,8 @@ class PlayerApp(Gtk.Application):
         self.pipeline = None
         self.window = None
         self.video_sink = None
-        self.control = None      # a castd.control backend, or None
+        self.control = None      # Miracast input (castd.control.Uibc), or None
+        self.adb = None          # USB debugging (castd.control.Adb), with --control
         self.recorder = None
         self._pending_saves = 0
         self._closing = False
@@ -316,21 +317,23 @@ class PlayerApp(Gtk.Application):
 
     # ---- phone control -----------------------------------------------------------------
     def ctl(self):
-        """The control backend if it is ready to send input, else None."""
-        return self.control if self.control and self.control.active else None
+        """The control backend ready to send input, else None. USB debugging wins
+        when it is set up: some phones (Xiaomi HyperOS) accept Miracast input but
+        ignore what arrives on it, while adb input always lands."""
+        for backend in (self.adb, self.control):
+            if backend and backend.active:
+                return backend
+        return None
 
     def set_control(self, uibc_target):
-        """Miracast input if the phone offered it, else USB debugging (with --control)."""
+        """Miracast input if the phone offered it; with --control, USB debugging too."""
+        if self.args.control and not self.adb:
+            self.adb = control.Adb(title=self.args.title, phone_ip=self.args.phone_ip, log=plog)
         old = self.control
         if uibc_target:
             if isinstance(old, control.Uibc) and old.target == uibc_target:
                 return
             self.control = control.Uibc(uibc_target, log=plog)
-        elif self.args.control:
-            if isinstance(old, control.Adb):
-                return
-            self.control = control.Adb(title=self.args.title, phone_ip=self.args.phone_ip,
-                                       log=plog)
         else:
             self.control = None
         if old:
@@ -545,9 +548,10 @@ class PlayerApp(Gtk.Application):
             parts.append(f"audio {a['in']} in, {a['n']} played, {a['late']} late, "
                          f"{a['overruns']} queue overruns, {margin}")
             a.update(n=0, late=0, overruns=0, min=None, max=None, **{"in": 0})  # per 10 s window
-        if self.control:
-            parts.append(f"phone control ({self.control.label}): "
-                         f"{self.control.sent} input events sent")
+        for backend in (self.adb, self.control):
+            if backend and (backend.sent or backend is self.ctl()):
+                parts.append(f"phone control ({backend.label}): "
+                             f"{backend.sent} input events sent")
         print("castd-player: stats: " + "; ".join(parts), flush=True)
         return True
 
@@ -601,9 +605,10 @@ class PlayerApp(Gtk.Application):
             self.report_stats()  # the last window, also for sessions shorter than 10 s
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
-        if self.control:
-            self.control.close()
-            self.control = None
+        for backend in (self.adb, self.control):
+            if backend:
+                backend.close()
+        self.adb = self.control = None
         if not self._pending_saves:
             self.quit()
         return False
