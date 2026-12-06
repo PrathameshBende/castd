@@ -310,7 +310,9 @@ class Daemon:
         self.set_state("negotiating")
         self.session = WfdSession(source_ip, self.on_session_ready, on_main(self.on_playing),
                                   on_main(self.on_session_ended), port=port,
-                                  rtp_port=self.rtp_port, log=lambda m: log(m))
+                                  rtp_port=self.rtp_port,
+                                  uibc=bool(self.config.get("phone-control")),
+                                  on_uibc=on_main(self.on_uibc), log=lambda m: log(m))
         self.session.start()
 
     def on_disconnected(self, reason):
@@ -335,12 +337,18 @@ class Daemon:
             self.player = Player(self.peer_name or "Phone", self.on_player_exit,
                                  fullscreen=bool(self.config.get("start-fullscreen")),
                                  latency_ms=int(self.config.get("latency-ms")),
-                                 port=self.rtp_port, log=lambda m: log(m))
+                                 port=self.rtp_port, uibc=info.get("uibc"),
+                                 log=lambda m: log(m))
             self.player.start()
             started.set()
             return False
         GLib.idle_add(start)
         started.wait(3)
+
+    def on_uibc(self, target):
+        """The phone turned control on/off mid-session (wfd_uibc_setting)."""
+        if self.player:
+            self.player.set_uibc(target)
 
     def on_playing(self):
         self.set_state("mirroring")

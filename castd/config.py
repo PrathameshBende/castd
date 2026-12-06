@@ -24,6 +24,7 @@ DEFAULTS = {
     "accept-mode": "ask",     # "ask" (prompt via the extension) or "always"
     "start-fullscreen": False,
     "latency-ms": 80,         # jitter buffer: lower = less delay, more stutter on bad links
+    "phone-control": False,   # offer to send mouse/keyboard back to the phone (UIBC)
 }
 
 

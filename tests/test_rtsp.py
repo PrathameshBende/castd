@@ -20,6 +20,7 @@ class FakeSource:
         self.seen = []        # first lines the sink sent
         self.headers = {}     # first line -> raw header block
         self.m3_reply = ""
+        self.m4_extra = ""    # extra M4 parameters (e.g. the phone's UIBC answer)
         self.buf = b""
         self.conn = None
 
@@ -65,7 +66,7 @@ class FakeSource:
             "wfd_audio_codecs: AAC 00000001 00\r\n"
             f"wfd_video_formats: {CHOSEN_VIDEO}\r\n"
             "wfd_presentation_URL: rtsp://255.255.255.255/wfd1.0/streamid=0 none\r\n"
-            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 1028 0 mode=play\r\n"))
+            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 1028 0 mode=play\r\n" + self.m4_extra))
         self.read()                                   # M4 reply
         self.req(4, "SET_PARAMETER", body="wfd_trigger_method: SETUP\r\n")
         self.read()                                   # M5 reply
@@ -88,8 +89,9 @@ class FakeSource:
         self.conn.close()
 
 
-def run_session(teardown_from_phone=True):
+def run_session(teardown_from_phone=True, uibc=False, m4_extra=""):
     src = FakeSource()
+    src.m4_extra = m4_extra
     events = {"ready": None, "playing": threading.Event(), "ended": None}
     done = threading.Event()
     session_box = {}
@@ -103,7 +105,7 @@ def run_session(teardown_from_phone=True):
         done.set()
 
     s = WfdSession("127.0.0.1", lambda info: events.__setitem__("ready", info), on_playing,
-                   on_ended, port=src.port, log=lambda m: None)
+                   on_ended, port=src.port, uibc=uibc, log=lambda m: None)
     session_box["s"] = s
     t = threading.Thread(target=src.run, args=(teardown_from_phone,), daemon=True)
     t.start()
@@ -141,3 +143,27 @@ def test_unreachable_source_ends_session():
     s.start()
     assert ended.wait(5)
     assert reasons == ["stopped"]
+
+
+PHONE_UIBC = ("wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list=SingleTouch, "
+              "Keyboard;hidc_cap_list=none;port=7239\r\nwfd_uibc_setting: enable\r\n")
+
+
+def test_no_uibc_offer_by_default():
+    src, ev = run_session(m4_extra=PHONE_UIBC)
+    assert "wfd_uibc_capability: none" in src.m3_reply
+    assert ev["ready"]["uibc"] is None
+
+
+def test_uibc_offer_taken_up_by_phone():
+    src, ev = run_session(uibc=True, m4_extra=PHONE_UIBC)
+    assert ("wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list=Mouse, "
+            "SingleTouch, Keyboard;hidc_cap_list=none;port=none") in src.m3_reply
+    assert ev["ready"]["uibc"] == ("127.0.0.1", 7239)
+
+
+def test_uibc_offer_ignored_or_disabled_by_phone():
+    _, ev = run_session(uibc=True)
+    assert ev["ready"]["uibc"] is None
+    _, ev = run_session(uibc=True, m4_extra=PHONE_UIBC.replace("enable", "disable"))
+    assert ev["ready"]["uibc"] is None

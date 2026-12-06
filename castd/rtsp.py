@@ -47,14 +47,26 @@ class WfdSession:
                       Start the player here so it is listening before media flows.
     on_playing()      after PLAY was acknowledged
     on_ended(reason)  the session is over (always called exactly once)
+    on_uibc(target)   phone control changed after on_ready: (ip, port) or None
+
+    uibc=True offers to send input back to the phone (UIBC); info['uibc'] is then
+    the (ip, port) to connect to, or None if the phone didn't take it up.
     """
 
     def __init__(self, source_ip, on_ready, on_playing, on_ended,
-                 port=wfd.RTSP_PORT, caps=None, rtp_port=wfd.RTP_PORT, log=print):
+                 port=wfd.RTSP_PORT, caps=None, rtp_port=wfd.RTP_PORT, uibc=False,
+                 on_uibc=None, log=print):
         self.source_ip, self.port, self.rtp_port = source_ip, port, rtp_port
         self.on_ready, self.on_playing, self.on_ended = on_ready, on_playing, on_ended
         self.caps = dict(caps or wfd.SINK_CAPS)
         self.caps["wfd_client_rtp_ports"] = f"RTP/AVP/UDP;unicast {rtp_port} 0 mode=play"
+        if uibc:
+            self.caps["wfd_uibc_capability"] = wfd.UIBC_SINK_CAPABILITY
+        self.on_uibc = on_uibc
+        self.uibc_port = None       # TCP port the phone listens on for input (from M4)
+        self.uibc_enabled = True    # wfd_uibc_setting; on unless the phone says disable
+        self.uibc_target = None     # last value reported to on_uibc
+        self.ready = False
         self.log = log
         self.sock = None
         self.buf = b""
@@ -161,10 +173,13 @@ class WfdSession:
                 self._request("OPTIONS", "*", [("Require", "org.wfa.wfd1.0")])  # M2
         elif m == "GET_PARAMETER":  # M3, or an M16 keep-alive when the body is empty
             names = [n.strip() for n in req.body.splitlines() if n.strip()]
+            if names:
+                self.log(f"rtsp: phone asks for {', '.join(names)}")
             body = "".join(f"{n}: {self.caps.get(n, 'none')}\r\n" for n in names)
             self._reply(req, body=body)
         elif m == "SET_PARAMETER":
             params = dict(re.findall(r"^([\w\-]+):\s*(.*?)\s*$", req.body, re.M))
+            self._update_uibc(params)
             if "wfd_presentation_URL" in params:  # M4
                 self.url = params["wfd_presentation_URL"].split()[0]
                 self.chosen = {"video": params.get("wfd_video_formats", ""),
@@ -188,10 +203,41 @@ class WfdSession:
         else:
             self._reply(req)
 
+    def _update_uibc(self, params):
+        """Track the phone's answer to our input offer (M4 and later SET_PARAMETERs)."""
+        if "wfd_uibc_capability" in params:
+            value = params["wfd_uibc_capability"]
+            self.log(f"rtsp: phone control (UIBC) capability from phone: {value}")
+            cap = wfd.parse_uibc_capability(value)
+            self.uibc_port = cap["port"] if cap else None
+        if "wfd_uibc_setting" in params:
+            value = params["wfd_uibc_setting"]
+            self.log(f"rtsp: phone control (UIBC) setting from phone: {value}")
+            self.uibc_enabled = value.strip().lower() != "disable"
+        target = self._uibc_target()
+        if target != self.uibc_target:
+            self.uibc_target = target
+            if self.ready and self.on_uibc:
+                self.on_uibc(target)
+
+    def _uibc_target(self):
+        if self.caps.get("wfd_uibc_capability", "none") == "none":
+            return None
+        if self.uibc_port and self.uibc_enabled:
+            return (self.source_ip, self.uibc_port)
+        return None
+
     def _setup_and_play(self):
         if not self.url:
             raise SessionEnded("phone sent SETUP trigger without a presentation URL")
-        self.on_ready(dict(self.chosen))
+        self.uibc_target = self._uibc_target()
+        if self.caps.get("wfd_uibc_capability", "none") != "none":
+            self.log("rtsp: phone control (UIBC): " + (
+                f"phone listens on port {self.uibc_port}" if self.uibc_target else
+                "the phone did not take it up" if not self.uibc_port else
+                "the phone has it switched off"))
+        self.ready = True
+        self.on_ready(dict(self.chosen, uibc=self.uibc_target))
         resp = self._request("SETUP", self.url, [
             ("Transport", f"RTP/AVP/UDP;unicast;client_port={self.rtp_port}")])
         self.session = (resp.h("session") or "").split(";")[0] or None

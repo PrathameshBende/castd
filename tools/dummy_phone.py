@@ -8,6 +8,7 @@ pattern (moving ball + clock) with ticking audio as H.264/AAC in MPEG-TS/RTP.
 
   python3 tools/dummy_phone.py --duration 30
   python3 tools/dummy_phone.py --mode 720p30 --keepalive 5 --end hangup
+  python3 tools/dummy_phone.py --uibc 7239     # accept input from castd, log it
 
 Exit code 0 when the session ran and ended as asked, 1 otherwise.
 """
@@ -16,6 +17,7 @@ import re
 import select
 import socket
 import sys
+import threading
 import time
 
 import gi
@@ -193,6 +195,52 @@ class Rtsp:
             self.reply(msg[1])  # a request from castd in between: just acknowledge it
 
 
+class UibcListener:
+    """The phone's end of the input back channel: castd connects and sends input
+    packets, which are decoded and logged ("phone: input: touch down at 960,540")."""
+
+    def __init__(self, port):
+        from castd import wfd
+        self.wfd = wfd
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", port))
+        self.srv.listen(1)
+        self.events = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            conn, peer = self.srv.accept()
+        except OSError:
+            return
+        log(f"input: castd connected for phone control from {peer[0]}")
+        data = b""
+        while True:
+            try:
+                chunk = conn.recv(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            events, data = self.wfd.parse_uibc_packets(data + chunk)
+            for ev in events:
+                self.events += 1
+                if "x" in ev:
+                    log(f"input: {ev['type']} at {ev['x']},{ev['y']}")
+                elif "code" in ev:
+                    c = ev["code"]
+                    log(f"input: {ev['type']} {chr(c)!r} ({c:#04x})")
+                elif "amount" in ev:
+                    log(f"input: {ev['type']} {ev['amount']:+d}")
+                else:
+                    log(f"input: {ev}")
+        log(f"input: castd closed phone control ({self.events} events)")
+
+    def close(self):
+        self.srv.close()
+
+
 def run(args):
     width, height, fps, video_format = MODES[args.mode]
     srv = socket.socket()
@@ -232,7 +280,7 @@ def run(args):
     log(f"castd connected from {peer[0]}")
     r = Rtsp(conn)
     stats = {"idr": 0, "keepalives": 0}
-    sender = None
+    sender = uibc = None
     try:
         # M1: our OPTIONS; castd replies, then sends its own OPTIONS (M2)
         r.request("OPTIONS", "*", headers="Require: org.wfa.wfd1.0\r\n")
@@ -256,11 +304,26 @@ def run(args):
         if "AAC" not in caps:
             raise RuntimeError("castd did not offer AAC audio")
         # M4: choose formats (as the Xiaomi did)
-        r.request("SET_PARAMETER", body=(
-            "wfd_audio_codecs: AAC 00000001 00\r\n"
-            f"wfd_video_formats: {video_format}\r\n"
-            f"wfd_presentation_URL: {URL} none\r\n"
-            f"wfd_client_rtp_ports: RTP/AVP/UDP;unicast {rtp_port} 0 mode=play\r\n"))
+        m4 = ("wfd_audio_codecs: AAC 00000001 00\r\n"
+              f"wfd_video_formats: {video_format}\r\n"
+              f"wfd_presentation_URL: {URL} none\r\n"
+              f"wfd_client_rtp_ports: RTP/AVP/UDP;unicast {rtp_port} 0 mode=play\r\n")
+        m = re.search(r"wfd_uibc_capability:\s*(.*?)\r?$", caps, re.M)
+        sink_uibc = m.group(1).strip() if m else "none"
+        log(f"castd's input offer (UIBC): {sink_uibc}")
+        uibc_later = None
+        if args.uibc and sink_uibc.lower() != "none":
+            uibc = UibcListener(args.uibc)
+            m4 += ("wfd_uibc_capability: input_category_list=GENERIC;generic_cap_list="
+                   f"SingleTouch, Keyboard;hidc_cap_list=none;port={args.uibc}\r\n")
+            if args.uibc_enable_after:
+                m4 += "wfd_uibc_setting: disable\r\n"
+                uibc_later = time.monotonic() + args.uibc_enable_after
+            else:
+                m4 += "wfd_uibc_setting: enable\r\n"
+            log(f"accepting input on port {args.uibc}"
+                + (f" from {args.uibc_enable_after:g} s into the cast" if uibc_later else ""))
+        r.request("SET_PARAMETER", body=m4)
         r.expect_reply("M4")
         # M5: trigger SETUP; castd sends SETUP (M6) and PLAY (M7)
         r.request("SET_PARAMETER", body="wfd_trigger_method: SETUP\r\n")
@@ -284,6 +347,8 @@ def run(args):
 
         # Playing: answer castd, send keep-alives, end after --duration
         end_at = time.monotonic() + args.duration if args.duration else None
+        if uibc_later:
+            uibc_later = time.monotonic() + args.uibc_enable_after
         next_keepalive = time.monotonic() + args.keepalive
         while True:
             now = time.monotonic()
@@ -305,6 +370,10 @@ def run(args):
                     stats["keepalives"] += 1
                 elif not first.startswith("RTSP/1.0"):
                     r.reply(h)
+            if uibc_later and time.monotonic() >= uibc_later:
+                uibc_later = None
+                r.request("SET_PARAMETER", body="wfd_uibc_setting: enable\r\n")
+                log("switched input on (wfd_uibc_setting: enable)")
             if time.monotonic() >= next_keepalive:
                 r.request("GET_PARAMETER")  # empty GET_PARAMETER = keep-alive
                 next_keepalive = time.monotonic() + args.keepalive
@@ -328,6 +397,8 @@ def run(args):
     finally:
         if sender:
             sender.stop()
+        if uibc:
+            uibc.close()
         conn.close()
 
 
@@ -351,6 +422,10 @@ def main():
                     help="draw the wall clock as squares (for tools/measure_delay.py)")
     ap.add_argument("--give-up-after", type=float, default=0,
                     help="withdraw the request if castd hasn't connected after this many s")
+    ap.add_argument("--uibc", type=int, default=0, metavar="PORT",
+                    help="take castd's input offer (UIBC) and listen for input on PORT")
+    ap.add_argument("--uibc-enable-after", type=float, default=0, metavar="S",
+                    help="start with input switched off, switch it on S seconds in")
     ap.add_argument("--no-request", action="store_true",
                     help="don't call DevRequest; just wait for castd to connect")
     args = ap.parse_args()

@@ -15,6 +15,7 @@
 #   WIFI=fake tools/e2e_headless.sh             # real daemon vs. dummy Wi-Fi stack
 #   TABLET=1 MODE=1080p30 tools/e2e_headless.sh  # tablet profile (Xiaomi Pad 6, 16:10)
 #   MODE=720p30 DURATION=40 END=hangup tools/e2e_headless.sh
+#   CONTROL=1 tools/e2e_headless.sh             # phone control: click, drag, scroll, type
 #
 # Results (logs, screenshot) go to $OUT (default: a new temp dir).
 set -euo pipefail
@@ -37,8 +38,30 @@ if [[ "${1:-}" != "--inner" ]]; then
   H="$T/data/gnome-shell/extensions/castd-e2e@local"; mkdir -p "$H"
   echo '{"uuid":"castd-e2e@local","name":"castd e2e helper","description":"test only","shell-version":["47","48","49","50"]}' > "$H/metadata.json"
   cat > "$H/extension.js" <<'EOF'
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-export default class { enable() { global.context.unsafe_mode = true; globalThis.E2EMain = Main; } disable() {} }
+export default class {
+  enable() {
+    global.context.unsafe_mode = true; globalThis.E2EMain = Main;
+    // synthetic mouse/keyboard for CONTROL=1, like a real user at the PC
+    const seat = Clutter.get_default_backend().get_default_seat();
+    const t = () => GLib.get_monotonic_time();
+    let ptr = null, kbd = null;
+    const p = () => (ptr ??= seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE));
+    const k = () => (kbd ??= seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE));
+    globalThis.E2EInput = {
+      move: (x, y) => p().notify_absolute_motion(t(), x, y),
+      button: down => p().notify_button(t(), Clutter.BUTTON_PRIMARY,
+        down ? Clutter.ButtonState.PRESSED : Clutter.ButtonState.RELEASED),
+      scroll: down => p().notify_discrete_scroll(t(),
+        down ? Clutter.ScrollDirection.DOWN : Clutter.ScrollDirection.UP, Clutter.ScrollSource.WHEEL),
+      key: keyval => { k().notify_keyval(t(), keyval, Clutter.KeyState.PRESSED);
+                       k().notify_keyval(t(), keyval, Clutter.KeyState.RELEASED); },
+    };
+  }
+  disable() {}
+}
 EOF
   real_dconf="$HOME/.config/dconf/user"
   before="$(stat -c %Y "$real_dconf" 2>/dev/null || echo none)"
@@ -66,6 +89,7 @@ trap cleanup EXIT
 gsettings set org.gnome.shell enabled-extensions "['castd-e2e@local', 'castd@local']"
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell.extensions.castd accept-mode ask
+[[ "${CONTROL:-}" == 1 ]] && gsettings set org.gnome.shell.extensions.castd phone-control true
 if [[ "${DELAY:-}" == 1 ]]; then
   gsettings set org.gnome.shell.extensions.castd start-fullscreen true
   [[ -n "${LATENCY_MS:-}" ]] && gsettings set org.gnome.shell.extensions.castd latency-ms "$LATENCY_MS"
@@ -113,6 +137,10 @@ wait_for 15 grep -q "prompter registered" "$OUT/daemon.log" \
 giveup=(); [[ "$ANSWER" == none ]] && giveup=(--give-up-after 4)
 [[ "${DELAY:-}" == 1 ]] && giveup+=(--clock-code)
 [[ "${TABLET:-}" == 1 ]] && giveup+=(--tablet)
+if [[ "${CONTROL:-}" == 1 ]]; then  # phone takes the input offer, switches it on 2 s in
+  MODE=720p30; DURATION=$(( DURATION > 30 ? DURATION : 30 ))
+  giveup+=(--uibc 17239 --uibc-enable-after 2)
+fi
 python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" "${giveup[@]}" \
   --duration "$DURATION" --end "$END" --keepalive 8 > "$OUT/phone.log" 2>&1 &
 phone=$!; pids+=($phone)
@@ -165,6 +193,9 @@ if [[ "${RADIO:-}" == 1 ]]; then
     > "$OUT/phone2.log" 2>&1 || fail "second cast after Wi-Fi came back failed"
   grep -E "ended cleanly" "$OUT/phone2.log"
   echo "PASS: recovered from Wi-Fi off/on"; exit 0
+fi
+if [[ "${CONTROL:-}" == 1 ]]; then
+  source "$REPO/tools/e2e_control.sh"
 fi
 if [[ "${DELAY:-}" == 1 ]]; then
   sleep 3

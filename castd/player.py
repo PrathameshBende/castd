@@ -11,9 +11,10 @@ class Player:
     """on_exit(code): 0 = window closed by the user, 2 = playback error,
     negative = killed by us."""
 
-    def __init__(self, title, on_exit, fullscreen=False, latency_ms=80, port=None, log=print):
+    def __init__(self, title, on_exit, fullscreen=False, latency_ms=80, port=None, uibc=None,
+                 log=print):
         self.title, self.on_exit, self.log = title, on_exit, log
-        self.port = port
+        self.port, self.uibc = port, uibc  # uibc: (ip, port) to send input to, or None
         self.fullscreen, self.latency_ms = fullscreen, latency_ms
         self.proc = None
         self.stopping = False
@@ -25,8 +26,11 @@ class Player:
             argv.append("--fullscreen")
         if self.port:
             argv += ["--port", str(self.port)]
+        if self.uibc:
+            argv += ["--uibc", f"{self.uibc[0]}:{self.uibc[1]}"]
         launcher = Gio.SubprocessLauncher.new(
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE
+            | Gio.SubprocessFlags.STDIN_PIPE)
         launcher.set_cwd(PROJECT_ROOT)
         launcher.setenv("PYTHONPATH", PROJECT_ROOT, True)
         self.proc = launcher.spawnv(argv)
@@ -58,6 +62,17 @@ class Player:
             code = proc.get_exit_status()
         self.proc = None
         self.on_exit(-1 if self.stopping else code)
+
+    def set_uibc(self, target):
+        """Tell the running window where to send input (or to stop): one line on stdin."""
+        self.uibc = target
+        if not self.proc:
+            return
+        line = f"uibc {target[0]}:{target[1]}\n" if target else "uibc off\n"
+        try:
+            self.proc.get_stdin_pipe().write_all(line.encode(), None)
+        except GLib.Error as e:
+            self.log(f"player: could not pass the phone control setting: {e.message}")
 
     def stop(self):
         if self.proc:

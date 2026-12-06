@@ -30,5 +30,10 @@
       <summary>Network buffer (ms)</summary>
       <description>Lower values reduce delay; raise it if the picture stutters.</description>
     </key>
+    <key name="phone-control" type="b">
+      <default>false</default>
+      <summary>Control the phone from this PC (experimental)</summary>
+      <description>Offer the phone mouse, touch and keyboard input from the mirroring window (Miracast UIBC). Only works if the phone supports it. Applies from the next connection.</description>
+    </key>
   </schema>
 </schemalist>

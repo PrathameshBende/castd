@@ -46,6 +46,8 @@ git clone <this repo> castd && cd castd
 2. On the PC: click **Accept** in the notification.
 3. The mirroring window opens. **F11**, **f** or double-click toggles fullscreen, **Esc** leaves it, **Ctrl+Q** or closing the window ends the cast.
 
+**Controlling the phone from the PC (experimental).** Switch on *Control the phone from this PC* in Wireless Display Settings, then start a new cast. If the phone accepts Miracast input (UIBC), clicks and drags in the window become taps and swipes, the wheel scrolls and typing goes to the phone; F11 and Ctrl+Q stay with the window. Whether a phone supports this is up to its maker: the log says what the phone answered (`journalctl --user -u castd | grep UIBC`).
+
 Turn receiving on/off from Quick Settings → **Mirroring**; its arrow menu has Disconnect and **Wireless Display Settings**.
 
 Logs: `journalctl --user -u castd -f`. During a cast the player prints stats every 10 s and when it closes (network loss, frames shown/dropped, audio buffers played/late).
@@ -79,7 +81,7 @@ tools/e2e_headless.sh              # full end-to-end test without a phone (see b
 
 **Dummy phone.** `tools/dummy_phone.py` is a software Miracast source: it plays the phone's side after pairing (same message order as the Xiaomi), streams a test pattern with a clock and ticking audio, and can end the session by stopping (TEARDOWN), hanging up, or waiting for castd. Wi-Fi Direct can't be faked with one radio, so `castd-daemon.py --dev` replaces it: the dummy phone asks to connect over D-Bus (`DevRequest`) instead of a radio.
 
-**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline|none` (none: the phone gives up while the prompt is open), `RADIO=1` (Wi-Fi off mid-cast, back on, cast again), `DELAY=1` (measure screen-to-screen delay), `MODE=<mode>` (every progressive CEA mode, `640x480p60` to `1080p60`; default 720p30), `TABLET=1` (a "Xiaomi Pad 6": 16:10 picture pillarboxed into 1080p30), `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`, `WIFI=fake` (see below). Test audio is muted. Audio timing varies between runs, so judge audio changes over several runs.
+**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline|none` (none: the phone gives up while the prompt is open), `RADIO=1` (Wi-Fi off mid-cast, back on, cast again), `DELAY=1` (measure screen-to-screen delay), `MODE=<mode>` (every progressive CEA mode, `640x480p60` to `1080p60`; default 720p30), `TABLET=1` (a "Xiaomi Pad 6": 16:10 picture pillarboxed into 1080p30), `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`, `CONTROL=1` (phone control: a synthetic mouse and keyboard tap, drag, scroll and type in the window; the dummy phone checks what arrives), `WIFI=fake` (see below). Test audio is muted. Audio timing varies between runs, so judge audio changes over several runs.
 
 **Dummy Wi-Fi.** `WIFI=fake tools/e2e_headless.sh` runs the real daemon (not `--dev`) against a fake wpa_supplicant, NetworkManager (`tools/fakebin/nmcli`) and logind (`tools/fake_wifi.py`) on a private system bus, so the actual Wi-Fi Direct code is exercised: advertising, pairing, Accept / Decline, the phone withdrawing, Wi-Fi turned off and on mid-cast, suspend and resume, wpa_supplicant restarting, and the phone dropping the link. The fakes refuse to run outside the test, and your real Wi-Fi is never touched.
 
@@ -89,7 +91,8 @@ Layout: `castd/` daemon and player, `castd@local/` GNOME extension, `data/` sche
 
 ## Limitations
 
-- Receives only (the PC can't cast to a TV), H.264 + AAC, no touch-back (UIBC) and no HDCP-protected content
+- Receives only (the PC can't cast to a TV), H.264 + AAC, no HDCP-protected content
+- Phone control (UIBC) is tested against the dummy phone only so far; single touch, no multi-touch or gestures
 - One phone at a time
 - Audio can make one small correction (~0.1 s) in the first seconds of a cast
 - Wi-Fi off/on, suspend and tablet behaviour are tested against the dummy Wi-Fi stack and dummy phone only so far
