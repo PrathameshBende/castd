@@ -340,6 +340,8 @@ class Daemon:
                                  port=self.rtp_port, uibc=info.get("uibc"),
                                  control=bool(self.config.get("phone-control")),
                                  phone_ip=self.session.source_ip if self.session else None,
+                                 on_keyframe=lambda: self.session and self.session.request_idr(),
+                                 audio=wfd.audio_kind(info.get("audio")),
                                  log=lambda m: log(m))
             self.player.start()
             started.set()

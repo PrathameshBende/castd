@@ -27,7 +27,15 @@ def device_info_ie(port=RTSP_PORT, throughput_mbps=50):
 # to 1080p60. Fields: native, preferred-mode, profile, level, CEA, VESA, HH,
 # latency, min-slice, slice-enc, frame-rate-ctl, max-hres, max-vres.
 VIDEO_FORMATS = "40 00 01 10 0001ffff 00000000 00000000 00 0000 0000 00 none none"
-AUDIO_CODECS = "AAC 00000001 00"  # AAC, 2 channels, 48 kHz
+# AAC 2ch 48 kHz (what phones pick), and LPCM 16-bit 2ch 48 kHz, which the spec
+# makes mandatory for sinks: some sources insist on it.
+AUDIO_CODECS = "AAC 00000001 00, LPCM 00000002 00"
+
+
+def audio_kind(chosen):
+    """The phone's wfd_audio_codecs choice -> 'aac', 'lpcm' or 'none'."""
+    c = (chosen or "").strip().upper()
+    return "lpcm" if c.startswith("LPCM") else "aac" if c.startswith("AAC") else "none"
 
 SINK_CAPS = {
     "wfd_video_formats": VIDEO_FORMATS,

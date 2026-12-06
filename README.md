@@ -11,12 +11,15 @@ Linux has had no maintained, desktop-integrated Miracast receiver; castd is one 
 ## Features
 
 - Works with the phone's built-in Cast / Screen mirroring (tested with Xiaomi HyperOS: Xiaomi 14 Civi)
-- Up to **1080p60** video with GPU decoding (NVIDIA NVDEC, VA-API, or software fallback) and AAC audio, kept in sync
+- Up to **1080p60** video with GPU decoding (NVIDIA NVDEC, VA-API, or software fallback) and AAC or LPCM audio, kept in sync
 - **Quick Settings toggle** ("Mirroring") with status, Disconnect and Settings
-- **Accept / Decline prompt** for each phone; requests are declined automatically while the screen is locked
+- **Accept / Decline / Always Allow prompt**; trusted phones connect without asking; every request is declined while the screen is locked
+- **Screenshots** (Ctrl+S) and **recordings** (Ctrl+R, saved as MP4 without re-encoding the video)
+- **Control the phone from the PC** (experimental): Miracast input, or USB debugging as a fallback
+- Keeps the PC awake and the screen on while a phone is shown
 - Runs as your user (no root at runtime); NetworkManager keeps managing your Wi-Fi
 - Doesn't need a Wi-Fi network: your PC can stay on Ethernet, the Wi-Fi card is only used for the direct link
-- Settings: display name, ask/always accept, fullscreen on start, network buffer (delay vs. smoothness)
+- Settings: display name, ask/always accept, trusted phones, fullscreen on start, network buffer (delay vs. smoothness), phone control
 
 ---
 
@@ -36,15 +39,18 @@ git clone <this repo> castd && cd castd
 ./setup.sh
 ```
 
-`setup.sh` installs the app to `~/.local/share/castd`, the settings schema, the GNOME extension and a systemd user service, and asks for sudo **once** to install a D-Bus policy that lets your user (only) use wpa_supplicant's Wi-Fi Direct API. Re-run it any time to update.
+`setup.sh` installs the app to `~/.local/share/castd`, the settings schema, the GNOME extension and a systemd user service, and asks for sudo **once** to install a D-Bus policy that lets your user (only) use wpa_supplicant's Wi-Fi Direct API. Re-run it any time to update. `./setup.sh --uninstall` removes all of it again (it asks whether to forget your settings too; screenshots and recordings stay).
 
 **Log out and back in once** after the first install so GNOME Shell loads the extension (Wayland can't reload the Shell). Until then castd accepts phones without asking.
 
 ## Usage
 
 1. On the phone: pull down Control Center → **Cast** (other brands: Screen mirroring / Smart View) and pick your PC, shown under its name (e.g. "fedora").
-2. On the PC: click **Accept** in the notification.
+2. On the PC: click **Accept** in the notification, or **Always Allow** to let this phone connect without asking from now on (not while the screen is locked; remove it again under *Trusted phones* in Wireless Display Settings).
 3. The mirroring window opens. **F11**, **f** or double-click toggles fullscreen, **Esc** leaves it, **Ctrl+Q** or closing the window ends the cast.
+4. **Ctrl+S** saves a screenshot of the phone's screen to Pictures/Screenshots. **Ctrl+R** starts and stops a recording; it is saved to Videos/Screencasts as MP4 when you stop it or the cast ends (the title shows ● while recording).
+
+While a phone is shown, castd keeps the screen on and the PC from suspending.
 
 **Controlling the phone from the PC (experimental).** Switch on *Control the phone from this PC* in Wireless Display Settings, then start a new cast. Click to tap, drag to swipe, right-click for Back, scroll with the wheel, type on the keyboard; F11 and Ctrl+Q stay with the window. A note at the bottom of the window says which way castd is controlling the phone:
 
@@ -87,17 +93,19 @@ tools/e2e_headless.sh              # full end-to-end test without a phone (see b
 
 **Dummy phone.** `tools/dummy_phone.py` is a software Miracast source: it plays the phone's side after pairing (same message order as the Xiaomi), streams a test pattern with a clock and ticking audio, and can end the session by stopping (TEARDOWN), hanging up, or waiting for castd. Wi-Fi Direct can't be faked with one radio, so `castd-daemon.py --dev` replaces it: the dummy phone asks to connect over D-Bus (`DevRequest`) instead of a radio.
 
-**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline|none` (none: the phone gives up while the prompt is open), `RADIO=1` (Wi-Fi off mid-cast, back on, cast again), `DELAY=1` (measure screen-to-screen delay), `MODE=<mode>` (every progressive CEA mode, `640x480p60` to `1080p60`; default 1080p60), `TABLET=1` (a "Xiaomi Pad 6": 16:10 picture pillarboxed into 1080p30), `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`, `CONTROL=1` / `CONTROL=adb` (phone control over Miracast input / over USB debugging against a fake adb, `tools/fakeadb/adb`: a synthetic mouse and keyboard tap, drag, scroll, type and click Back in the window, and the test checks what reaches the phone), `WIFI=fake` (see below). Test audio is muted. Audio timing varies between runs, so judge audio changes over several runs.
+**All tests.** `tools/e2e_all.sh` runs the unit tests and every end-to-end scenario below (about 6 minutes) and prints a summary.
+
+**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline|none` (none: the phone gives up while the prompt is open), `RADIO=1` (Wi-Fi off mid-cast, back on, cast again), `DELAY=1` (measure screen-to-screen delay), `MODE=<mode>` (every progressive CEA mode, `640x480p60` to `1080p60`; default 1080p60), `TABLET=1` (a "Xiaomi Pad 6": 16:10 picture pillarboxed into 1080p30), `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`, `CONTROL=1` / `CONTROL=adb` (phone control over Miracast input / over USB debugging against a fake adb, `tools/fakeadb/adb`: a synthetic mouse and keyboard tap, drag, scroll, type and click Back in the window, and the test checks what reaches the phone), `TRUST=1` (Always Allow, a trusted phone connecting without a prompt, an unknown one still asked, everything declined while locked), `PREFS=1` (opens the settings window and screenshots it), `RECORD=1` (Ctrl+S and Ctrl+R through a synthetic keyboard; checks the PNG and the MP4, including a recording still running when the cast ends), `AUDIO=lpcm` (the dummy phone sends LPCM packed as Android does, via `tools/tsmux.py`), `WIFI=fake` (see below). Every run also checks that the PC is kept awake during the cast (a fake session manager records the request). Test audio is muted; screenshots and recordings go to the test directory. Audio timing varies between runs, so judge audio changes over several runs.
 
 **Dummy Wi-Fi.** `WIFI=fake tools/e2e_headless.sh` runs the real daemon (not `--dev`) against a fake wpa_supplicant, NetworkManager (`tools/fakebin/nmcli`) and logind (`tools/fake_wifi.py`) on a private system bus, so the actual Wi-Fi Direct code is exercised: advertising, pairing, Accept / Decline, the phone withdrawing, Wi-Fi turned off and on mid-cast, suspend and resume, wpa_supplicant restarting, and the phone dropping the link. The fakes refuse to run outside the test, and your real Wi-Fi is never touched.
 
 **Delay.** `tools/measure_delay.py` reads a clock the dummy phone draws as squares (`--clock-code`) back from screenshots of castd's window. With the defaults, phone frame to PC screen is about 350 ms in the test setup (castd's own buffering: 200 ms).
 
-Layout: `castd/` daemon and player, `castd@local/` GNOME extension, `data/` schema, D-Bus policy and service unit, `tools/` dummy phone and e2e test, `spike/` the original proof of concept.
+Layout: `castd/` daemon, player, phone control (`control.py`), screenshots and recordings (`capture.py`), `castd@local/` GNOME extension, `data/` schema, D-Bus policy and service unit, `tools/` dummy phone and e2e test, `spike/` the original proof of concept.
 
 ## Limitations
 
-- Receives only (the PC can't cast to a TV), H.264 + AAC, no HDCP-protected content
+- Receives only (the PC can't cast to a TV), H.264 with AAC or LPCM audio, no HDCP-protected content
 - Phone control is tested against the dummy phone and a fake adb only so far; single touch, no pinch or multi-finger gestures
 - One phone at a time
 - Audio can make one small correction (~0.1 s) in the first seconds of a cast

@@ -12,10 +12,12 @@ class Player:
     negative = killed by us."""
 
     def __init__(self, title, on_exit, fullscreen=False, latency_ms=80, port=None, uibc=None,
-                 control=False, phone_ip=None, log=print):
+                 control=False, phone_ip=None, on_keyframe=None, audio="aac", log=print):
         self.title, self.on_exit, self.log = title, on_exit, log
         self.port, self.uibc = port, uibc  # uibc: (ip, port) to send input to, or None
         self.control, self.phone_ip = control, phone_ip
+        self.on_keyframe = on_keyframe  # the window wants a keyframe (recording starts)
+        self.audio = audio              # the phone's audio codec: aac, lpcm or none
         self.fullscreen, self.latency_ms = fullscreen, latency_ms
         self.proc = None
         self.stopping = False
@@ -25,6 +27,7 @@ class Player:
                 "--latency", str(self.latency_ms)]
         if self.fullscreen:
             argv.append("--fullscreen")
+        argv += ["--audio", self.audio]
         if self.port:
             argv += ["--port", str(self.port)]
         if self.uibc:
@@ -53,6 +56,8 @@ class Player:
                 return
             if line.strip():
                 self.log(f"player: {line.strip()}")
+                if line.strip() == "castd-player: request keyframe" and self.on_keyframe:
+                    self.on_keyframe()
             s.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
         stream.read_line_async(GLib.PRIORITY_DEFAULT, None, got_line)
 

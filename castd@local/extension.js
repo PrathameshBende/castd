@@ -4,8 +4,9 @@
  *   status in the subtitle, a menu with details, Disconnect and Settings.
  * - Panel icon while a phone is connecting or being shown.
  * - Connection prompt: castd emits ConnectionRequest when a phone asks to
- *   connect; we show a notification with Accept / Decline. While the screen is
- *   locked, requests are declined without asking.
+ *   connect; we show a notification with Decline / Always Allow / Accept.
+ *   Trusted phones (Always Allow) connect without asking. While the screen is
+ *   locked, every request is declined without asking.
  *
  * Talks to the daemon on the session bus (local.castd, /local/castd). All calls
  * are asynchronous, so a stuck daemon can't freeze the Shell.
@@ -238,22 +239,31 @@ export default class CastdExtension extends Extension {
             call(this.proxy, 'Reject');
             return;
         }
-        if (!this._source) {
-            this._source = new MessageTray.Source({
-                title: _('Wireless Display'),
+        if (this.settings.get_strv('trusted-devices').includes(peer)) {
+            call(this.proxy, 'Accept');
+            const note = new MessageTray.Notification({
+                source: this._ensureSource(),
+                title: _('%s is sharing its screen').format(peer),
+                body: _('A trusted phone. Manage trusted phones in Wireless Display Settings.'),
                 iconName: ICON,
             });
-            this._source.connect('destroy', () => (this._source = null));
-            Main.messageTray.add(this._source);
+            this._source.addNotification(note);
+            return;
         }
         const notification = new MessageTray.Notification({
-            source: this._source,
+            source: this._ensureSource(),
             title: _('%s wants to share its screen').format(peer),
             body: _('Accept to show it in a window on this PC.'),
             iconName: ICON,
             urgency: MessageTray.Urgency.CRITICAL,
         });
         notification.addAction(_('Decline'), () => this._answer(notification, 'Reject'));
+        notification.addAction(_('Always Allow'), () => {
+            const trusted = this.settings.get_strv('trusted-devices');
+            if (!trusted.includes(peer))
+                this.settings.set_strv('trusted-devices', [...trusted, peer]);
+            this._answer(notification, 'Accept');
+        });
         notification.addAction(_('Accept'), () => this._answer(notification, 'Accept'));
         notification.connect('destroy', (_n, reason) => {
             if (this._request !== notification)
@@ -264,6 +274,18 @@ export default class CastdExtension extends Extension {
         });
         this._request = notification;
         this._source.addNotification(notification);
+    }
+
+    _ensureSource() {
+        if (!this._source) {
+            this._source = new MessageTray.Source({
+                title: _('Wireless Display'),
+                iconName: ICON,
+            });
+            this._source.connect('destroy', () => (this._source = null));
+            Main.messageTray.add(this._source);
+        }
+        return this._source;
     }
 
     _answer(notification, method) {

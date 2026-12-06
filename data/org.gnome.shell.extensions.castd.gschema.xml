@@ -30,6 +30,11 @@
       <summary>Network buffer (ms)</summary>
       <description>Lower values reduce delay; raise it if the picture stutters.</description>
     </key>
+    <key name="trusted-devices" type="as">
+      <default>[]</default>
+      <summary>Trusted phones</summary>
+      <description>Phones (by the name they announce) that connect without asking, except while the screen is locked. Added with "Always Allow" in the connection prompt.</description>
+    </key>
     <key name="phone-control" type="b">
       <default>false</default>
       <summary>Control the phone from this PC (experimental)</summary>

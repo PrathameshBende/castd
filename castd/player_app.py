@@ -3,8 +3,9 @@
 Run by the daemon as a separate process (so a GPU/GStreamer crash can't take
 the daemon down):  python3 -m castd.player_app --title "Phone name"
 
-Keys: F11 / double-click toggle fullscreen, Esc leaves fullscreen, Ctrl+Q or
-closing the window ends the session. Exit code 0 = closed by the user,
+Keys: F11 / double-click toggle fullscreen, Esc leaves fullscreen, Ctrl+S saves a
+screenshot, Ctrl+R starts/stops recording, Ctrl+Q or closing the window ends the
+session. Exit code 0 = closed by the user,
 2 = playback error.
 
 Phone control (castd/control.py): over Miracast input with --uibc IP:PORT (or
@@ -25,7 +26,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gst, Gtk  # noqa: E402
 
-from . import control, wfd  # noqa: E402
+from . import capture, control, wfd  # noqa: E402
 
 try:  # GLib >= 2.82 moved this; the old name still works but warns
     from gi.repository import GLibUnix  # noqa: E402
@@ -41,6 +42,9 @@ except (ImportError, ValueError):
 
 VIDEO_DECODERS = ("nvh264dec", "vah264dec", "avdec_h264", "openh264dec")
 AUDIO_DECODERS = ("fdkaacdec", "avdec_aac", "faad")
+# tsdemux names Wi-Fi Display LPCM (stream type 0x83) audio/x-private2-lpcm
+LPCM_CAPS = ("audio/x-private2-lpcm", "audio/x-private-ts-lpcm", "audio/x-private1-lpcm",
+             "audio/x-lpcm")
 
 CSS = b"""
 window.castd-player { background: black; }
@@ -57,7 +61,7 @@ def first_available(names):
     return None
 
 
-def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True):
+def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"):
     """Return (pipeline, decoder name). The video branch goes to the caller's sink.
 
     A/V sync: both sinks play by timestamp against the pipeline clock, so audio
@@ -68,14 +72,23 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True):
     vdec = first_available(VIDEO_DECODERS)
     if not vdec:
         raise RuntimeError("no H.264 decoder found (install gstreamer1-plugins-bad-free)")
-    adec = first_available(AUDIO_DECODERS)
+    if audio == "lpcm":
+        adec = "dvdlpcmdec" if Gst.ElementFactory.find("dvdlpcmdec") else None
+        parse = ""
+    elif audio == "aac":
+        adec = first_available(AUDIO_DECODERS)
+        parse = "aacparse ! "
+    else:
+        adec = None
     convert = "glupload ! glcolorconvert" if gl else "videoconvert"
     s = "true" if sync else "false"
     desc = (
         f"udpsrc port={port} buffer-size=4194304 "
         "caps=\"application/x-rtp,media=video,clock-rate=90000,encoding-name=MP2T\" "
         f"! rtpjitterbuffer name=jbuf latency={latency_ms} drop-on-latency=true "
-        "! rtpmp2tdepay ! tsdemux name=demux latency=40 "
+        # rec_tee: the raw stream for recordings (castd/capture.py)
+        "! rtpmp2tdepay ! tee name=rec_tee ! queue max-size-buffers=0 max-size-time=0 "
+        "max-size-bytes=0 ! tsdemux name=demux latency=40 "
         # Branches are linked to the demuxer by caps in on_demux_pad (below), not
         # with "demux. !": the demuxer creates its pads in stream order, so a
         # plain "demux." sometimes wired the audio pad into the video branch.
@@ -97,12 +110,14 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True):
         # leaky: if audio ever backs up, drop the oldest instead of drifting behind
         desc += ("queue name=aqueue max-size-time=1000000000 max-size-buffers=0 "
                  "max-size-bytes=0 leaky=downstream "
-                 f"! aacparse ! {adec} ! audioconvert ! audioresample ! {asink} name=asink ")
+                 f"! {parse}{adec} ! audioconvert ! audioresample ! {asink} name=asink ")
     pipeline = Gst.parse_launch(desc)
     if os.environ.get("CASTD_MUTE") and pipeline.get_by_name("asink"):
         pipeline.get_by_name("asink").set_property("mute", True)  # tests: silent, same timing
-    branches = {"video/x-h264": pipeline.get_by_name("vqueue"),
-                "audio/mpeg": pipeline.get_by_name("aqueue")}
+    aq = pipeline.get_by_name("aqueue")
+    branches = {"video/x-h264": pipeline.get_by_name("vqueue")}
+    for kind in (LPCM_CAPS if audio == "lpcm" else ("audio/mpeg",)):
+        branches[kind] = aq
     pipeline.get_by_name("demux").connect("pad-added", on_demux_pad, branches)
     # The sink is created by the caller (its paintable goes into the GTK window).
     pipeline.add(video_sink)
@@ -154,6 +169,9 @@ class PlayerApp(Gtk.Application):
         self.window = None
         self.video_sink = None
         self.control = None      # a castd.control backend, or None
+        self.recorder = None
+        self._pending_saves = 0
+        self._closing = False
         self.control_shown = None
         self.keys_down = {}      # keycode -> (char, name) sent on press, for the release
 
@@ -210,7 +228,8 @@ class PlayerApp(Gtk.Application):
         try:
             self.pipeline, vdec = build_pipeline(self.args.port, self.args.latency, sink,
                                                  gl=not self.args.no_gl,
-                                                 sync=not self.args.no_sync)
+                                                 sync=not self.args.no_sync,
+                                                 audio=self.args.audio)
         except (GLib.Error, RuntimeError) as e:
             print(f"castd-player: {e}", file=sys.stderr)
             self.exit_code = 2
@@ -222,6 +241,7 @@ class PlayerApp(Gtk.Application):
         bus.connect("message", self.on_message)
         sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self.on_first_frame)
         self.pipeline.set_state(Gst.State.PLAYING)
+        self.recorder = capture.Recorder(self.pipeline, log=plog)
         self.audio = {"in": 0, "overruns": 0, "late": 0, "n": 0, "min": None, "max": None}
         aq = self.pipeline.get_by_name("aqueue")
         if aq:
@@ -236,6 +256,12 @@ class PlayerApp(Gtk.Application):
         if self.args.fullscreen:
             win.fullscreen()
         win.present()
+        # No screen blanking or automatic suspend while the phone is on screen
+        self.inhibit_cookie = self.inhibit(
+            win, Gtk.ApplicationInhibitFlags.IDLE | Gtk.ApplicationInhibitFlags.SUSPEND,
+            f"Showing {self.args.title}'s screen")
+        plog("keeping the screen on" if self.inhibit_cookie
+             else "keeping the screen on (Wayland idle inhibit only)")
 
     def on_first_frame(self, _pad, _info):
         print("castd-player: first frame shown", flush=True)
@@ -249,6 +275,13 @@ class PlayerApp(Gtk.Application):
             self.window.fullscreen()
 
     def on_key(self, _ctl, keyval, keycode, state):
+        ctrl = state & Gdk.ModifierType.CONTROL_MASK
+        if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self.take_screenshot()
+            return True
+        if ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            self.toggle_recording()
+            return True
         ctl = self.ctl()
         local = keyval == Gdk.KEY_F11 or (keyval == Gdk.KEY_q
                                           and state & Gdk.ModifierType.CONTROL_MASK)
@@ -314,6 +347,41 @@ class PlayerApp(Gtk.Application):
                                  f"right-click: Back{extra} · F11: fullscreen")
         return True
 
+    # ---- screenshot / recording -------------------------------------------------------
+    def take_screenshot(self):
+        path = capture.screenshot_path(self.args.title)
+        size = capture.save_screenshot(self.picture.get_paintable(),
+                                       self.window.get_renderer(), path)
+        if size:
+            plog(f"screenshot saved: {path} ({size[0]}x{size[1]})")
+            self.show_status(f"Screenshot saved to {os.path.basename(os.path.dirname(path))}: "
+                             f"{os.path.basename(path)}")
+        else:
+            plog("screenshot: no picture yet")
+
+    def toggle_recording(self):
+        rec = self.recorder
+        if not rec:
+            return
+        if rec.recording:
+            self._pending_saves += 1
+            rec.stop(on_done=lambda path, secs: GLib.idle_add(self._recording_saved, path))
+            self.window.set_title(self.args.title)
+            self.show_status("Saving the recording…")
+        elif rec.start(capture.recording_path(self.args.title)):
+            plog("request keyframe")  # the daemon asks the phone for one: clean start
+            self.window.set_title(f"● {self.args.title}")
+            self.show_status("● Recording · Ctrl+R to stop", seconds=0)
+
+    def _recording_saved(self, path):
+        if self.window:
+            self.show_status(f"Recording saved to {os.path.basename(os.path.dirname(path))}: "
+                             f"{os.path.basename(path)}")
+        self._pending_saves -= 1
+        if self._closing and not self._pending_saves:
+            self._close_pipeline()
+        return False
+
     def show_status(self, text, seconds=5):
         self.status.set_label(text)
         self.status.set_visible(True)
@@ -324,7 +392,7 @@ class PlayerApp(Gtk.Application):
             self._status_timer = None
             self.status.set_visible(False)
             return False
-        self._status_timer = GLib.timeout_add_seconds(seconds, hide)
+        self._status_timer = GLib.timeout_add_seconds(seconds, hide) if seconds else None
 
     def _add_control_handlers(self, widget):
         drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)  # mouse and touchscreen
@@ -508,13 +576,33 @@ class PlayerApp(Gtk.Application):
             self.on_close()
 
     def on_close(self, *_):
+        if self._closing:
+            return False
+        if self.recorder and self.recorder.recording:
+            # finish the file first; quit once it is saved
+            self._pending_saves += 1
+            self.recorder.stop(on_done=lambda path, secs: GLib.idle_add(self._recording_saved,
+                                                                        path))
+            self._closing = True
+            if self.window:
+                self.window.set_visible(False)
+            GLib.timeout_add_seconds(1, self._close_pipeline)
+            return True
+        return self._close_pipeline()
+
+    def _close_pipeline(self):
+        if getattr(self, "inhibit_cookie", 0):
+            self.uninhibit(self.inhibit_cookie)
+            self.inhibit_cookie = 0
         if self.pipeline:
             self.report_stats()  # the last window, also for sessions shorter than 10 s
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
         if self.control:
             self.control.close()
-        self.quit()
+            self.control = None
+        if not self._pending_saves:
+            self.quit()
         return False
 
 
@@ -524,6 +612,8 @@ def main():
     ap.add_argument("--port", type=int, default=wfd.RTP_PORT)
     ap.add_argument("--latency", type=int, default=80, help="jitter buffer in ms")
     ap.add_argument("--fullscreen", action="store_true")
+    ap.add_argument("--audio", choices=["aac", "lpcm", "none"], default="aac",
+                    help="audio codec the phone chose")
     ap.add_argument("--uibc", help="send input to the phone at IP:PORT (Miracast UIBC)")
     ap.add_argument("--control", action="store_true",
                     help="control the phone: Miracast input if offered, else USB debugging")

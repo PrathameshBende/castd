@@ -82,6 +82,8 @@ export default class CastdPreferences extends ExtensionPreferences {
             (askRow.active = settings.get_string('accept-mode') === 'ask'));
         receiving.add(askRow);
 
+        this._addTrusted(page, settings);
+
         // ---- Playback ------------------------------------------------------
         const playback = new Adw.PreferencesGroup({
             title: _('Playback'),
@@ -131,6 +133,40 @@ export default class CastdPreferences extends ExtensionPreferences {
         service.add(statusRow);
 
         this._watchStatus(window, statusRow);
+    }
+
+    /** "Trusted phones": names added with Always Allow, each removable. */
+    _addTrusted(page, settings) {
+        const group = new Adw.PreferencesGroup({
+            title: _('Trusted phones'),
+            description: _('These connect without asking, except while the screen is locked. A phone is recognised by the name it announces.'),
+        });
+        page.add(group);
+        let rows = [];
+        const rebuild = () => {
+            rows.forEach(r => group.remove(r));
+            const trusted = settings.get_strv('trusted-devices');
+            rows = trusted.length ? trusted.map(name => {
+                const row = new Adw.ActionRow({title: name});
+                const remove = new Gtk.Button({
+                    icon_name: 'user-trash-symbolic',
+                    valign: Gtk.Align.CENTER,
+                    tooltip_text: _('Ask again before this phone connects'),
+                    css_classes: ['flat'],
+                });
+                remove.connect('clicked', () => settings.set_strv('trusted-devices',
+                    settings.get_strv('trusted-devices').filter(n => n !== name)));
+                row.add_suffix(remove);
+                return row;
+            }) : [new Adw.ActionRow({
+                title: _('None yet'),
+                subtitle: _('Choose “Always Allow” when a phone asks to connect.'),
+            })];
+            rows.forEach(r => group.add(r));
+        };
+        const id = settings.connect('changed::trusted-devices', rebuild);
+        group.connect('destroy', () => settings.disconnect(id));
+        rebuild();
     }
 
     /** Keep the service row's subtitle in step with the daemon. */

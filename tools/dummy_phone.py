@@ -16,6 +16,7 @@ import argparse
 import re
 import select
 import socket
+import struct
 import sys
 import threading
 import time
@@ -129,6 +130,92 @@ class Sender:
         self.venc.get_static_pad("src").send_event(ev)
 
     def stop(self):
+        self.pipeline.set_state(Gst.State.NULL)
+
+
+class LpcmSender:
+    """Like Sender, but with LPCM audio packed the way Android's Wi-Fi Display
+    source does (tools/tsmux.py), which GStreamer's muxer can't produce; the TS
+    packets go out in RTP from here."""
+
+    def __init__(self, host, port, width, height, fps, aspect=None):
+        sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
+        from tsmux import TsMux
+        venc = first_element(["nvh264enc", "x264enc", "openh264enc"])
+        venc_opts = {
+            "nvh264enc": f"preset=low-latency-hq bframes=0 gop-size={fps}",
+            "x264enc": f"tune=zerolatency speed-preset=ultrafast key-int-max={fps}",
+            "openh264enc": "",
+        }[venc]
+        desc = (
+            "videotestsrc is-live=true pattern=ball " + Sender._picture(width, height, fps, aspect)
+            + "! timeoverlay font-desc=\"Sans 48\" halignment=center valignment=center "
+            f"! videoconvert ! {venc} name=venc {venc_opts} "
+            "! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 "
+            "! video/x-h264,stream-format=byte-stream,alignment=au "
+            "! appsink name=v sync=false max-buffers=60 "
+            "audiotestsrc is-live=true wave=ticks volume=0.4 samplesperbuffer=480 "
+            "! audio/x-raw,format=S16BE,rate=48000,channels=2,layout=interleaved "
+            "! appsink name=a sync=false max-buffers=100"
+        )
+        self.pipeline = Gst.parse_launch(desc)
+        self.venc = self.pipeline.get_by_name("venc")
+        self.encoder = venc + " + LPCM"
+        self.mux = TsMux()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.dest = (host, port)
+        self.seq = 0
+        self.lock = threading.Lock()
+        self.running = False
+        self.last_psi = 0
+        self.t0 = None
+
+    def _clock90(self):
+        return int((time.monotonic() - self.t0) * 90000) + 90000
+
+    def _send(self, packets):
+        now = time.monotonic()
+        if now - self.last_psi > 0.1:
+            packets = self.mux.psi() + packets
+            self.last_psi = now
+        for i in range(0, len(packets), 7):
+            payload = b"".join(packets[i:i + 7])
+            rtp = struct.pack(">BBHII", 0x80, 33, self.seq & 0xFFFF,
+                              self._clock90() & 0xFFFFFFFF, 0x0CA57D) + payload
+            self.seq += 1
+            self.sock.sendto(rtp, self.dest)
+
+    def _pump(self, name):
+        sink = self.pipeline.get_by_name(name)
+        while self.running:
+            sample = sink.emit("try-pull-sample", 200 * Gst.MSECOND)
+            if not sample:
+                continue
+            buf = sample.get_buffer()
+            data = buf.extract_dup(0, buf.get_size())
+            # Running time (encoders offset their timestamps by 1000 h); then
+            # PTS = capture time + 200 ms, PCR = now, so the PCR stays behind
+            rt = sample.get_segment().to_running_time(Gst.Format.TIME, buf.pts)
+            pts = 90000 + 18000 + rt * 9 // 100000
+            with self.lock:
+                if name == "v":
+                    self._send(self.mux.video(pts, data, pcr=self._clock90()))
+                else:
+                    self._send(self.mux.lpcm(pts, data))
+
+    def start(self):
+        self.t0 = time.monotonic()
+        self.running = True
+        self.pipeline.set_state(Gst.State.PLAYING)
+        for name in ("v", "a"):
+            threading.Thread(target=self._pump, args=(name,), daemon=True).start()
+
+    def keyframe(self):
+        ev = GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)
+        self.venc.get_static_pad("src").send_event(ev)
+
+    def stop(self):
+        self.running = False
         self.pipeline.set_state(Gst.State.NULL)
 
 
@@ -301,10 +388,11 @@ def run(args):
         _, _, caps = r.expect_reply("M3")
         m = re.search(r"wfd_client_rtp_ports:\s*RTP/AVP/UDP;unicast (\d+)", caps)
         rtp_port = int(m.group(1)) if m else 1028
-        if "AAC" not in caps:
-            raise RuntimeError("castd did not offer AAC audio")
+        if args.audio.upper() not in caps:
+            raise RuntimeError(f"castd did not offer {args.audio.upper()} audio")
+        audio_choice = "AAC 00000001 00" if args.audio == "aac" else "LPCM 00000002 00"
         # M4: choose formats (as the Xiaomi did)
-        m4 = ("wfd_audio_codecs: AAC 00000001 00\r\n"
+        m4 = (f"wfd_audio_codecs: {audio_choice}\r\n"
               f"wfd_video_formats: {video_format}\r\n"
               f"wfd_presentation_URL: {URL} none\r\n"
               f"wfd_client_rtp_ports: RTP/AVP/UDP;unicast {rtp_port} 0 mode=play\r\n")
@@ -340,8 +428,11 @@ def run(args):
             raise RuntimeError(f"expected PLAY with our session, got {first} {h}")
         r.reply(h, f"Session: {SESSION}\r\n")
 
-        sender = Sender(peer[0], rtp_port, width, height, fps, clock_code=args.clock_code,
-                        aspect=args.aspect)
+        if args.audio == "lpcm":
+            sender = LpcmSender(peer[0], rtp_port, width, height, fps, aspect=args.aspect)
+        else:
+            sender = Sender(peer[0], rtp_port, width, height, fps, clock_code=args.clock_code,
+                            aspect=args.aspect)
         sender.start()
         log(f"streaming {args.mode} ({sender.encoder}) to {peer[0]}:{rtp_port}")
 
@@ -422,6 +513,8 @@ def main():
                     help="draw the wall clock as squares (for tools/measure_delay.py)")
     ap.add_argument("--give-up-after", type=float, default=0,
                     help="withdraw the request if castd hasn't connected after this many s")
+    ap.add_argument("--audio", choices=["aac", "lpcm"], default="aac",
+                    help="audio codec to pick; lpcm is packed as Android does (tools/tsmux.py)")
     ap.add_argument("--uibc", type=int, default=0, metavar="PORT",
                     help="take castd's input offer (UIBC) and listen for input on PORT")
     ap.add_argument("--uibc-enable-after", type=float, default=0, metavar="S",

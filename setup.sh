@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # castd installer for Fedora GNOME. Re-run any time to update.
+#   ./setup.sh               install or update
+#   ./setup.sh --uninstall   remove castd (screenshots and recordings stay)
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +12,38 @@ POLICY="/etc/dbus-1/system.d/castd-$USER.conf"
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
+EXT_UUID="castd@local"
+EXT_DIR="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
+
+if [[ "${1:-}" == "--uninstall" ]]; then
+  say "Stopping the castd service"
+  systemctl --user disable --now castd.service 2>/dev/null || true
+  rm -f "$UNIT_DIR/castd.service"
+  systemctl --user daemon-reload 2>/dev/null || true
+  say "Removing the GNOME Shell extension"
+  gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
+  rm -rf "$EXT_DIR"
+  say "Removing castd from $APP_DIR"
+  rm -rf "$APP_DIR"
+  rmdir "$(dirname "$APP_DIR")" 2>/dev/null || true
+  if [[ -f "$SCHEMA_DIR/org.gnome.shell.extensions.castd.gschema.xml" ]]; then
+    rm -f "$SCHEMA_DIR/org.gnome.shell.extensions.castd.gschema.xml"
+    glib-compile-schemas "$SCHEMA_DIR" 2>/dev/null || true
+  fi
+  if [[ -f "$POLICY" ]]; then
+    say "Removing the Wi-Fi Direct permission (needs sudo)"
+    sudo rm -f "$POLICY"
+    sudo systemctl reload dbus-broker.service 2>/dev/null || sudo systemctl reload dbus.service || true
+  fi
+  ans=n
+  [[ -t 0 ]] && read -rp "Also forget castd's settings (display name, trusted phones)? [y/N] " ans
+  if [[ "${ans:-n}" =~ ^[Yy] ]]; then
+    dconf reset -f /org/gnome/shell/extensions/castd/ 2>/dev/null || true
+    say "Settings forgotten"
+  fi
+  say "castd is removed. Screenshots and recordings in Pictures/Screenshots and Videos/Screencasts stay."
+  exit 0
+fi
 
 # ---- 1. dependencies ------------------------------------------------------
 # GStreamer element -> Fedora package that provides it
@@ -76,8 +110,6 @@ if [[ "$(nmcli radio wifi)" != "enabled" ]]; then
 fi
 
 # ---- 6. GNOME Shell extension (Quick Settings toggle, connection prompts) ----
-EXT_UUID="castd@local"
-EXT_DIR="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
 say "Installing the GNOME Shell extension"
 ext_new=0
 [[ -d "$EXT_DIR" ]] || ext_new=1
