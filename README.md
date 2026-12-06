@@ -35,7 +35,7 @@ Linux has had no maintained, desktop-integrated Miracast receiver; castd is one 
 ## Installation
 
 ```bash
-git clone <this repo> castd && cd castd
+git clone https://github.com/PrathameshBende/castd.git && cd castd
 ./setup.sh
 ```
 
@@ -111,3 +111,7 @@ Layout: `castd/` daemon, player, phone control (`control.py`), screenshots and r
 - Audio can make one small correction (~0.1 s) in the first seconds of a cast
 - Wi-Fi off/on, suspend and tablet behaviour are tested against the dummy Wi-Fi stack and dummy phone only so far
 - Tested with Xiaomi HyperOS; other phones should work if they speak standard Miracast, reports welcome
+
+## License
+
+GPL-2.0-or-later. See [LICENSE](LICENSE).
