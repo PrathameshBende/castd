@@ -1,5 +1,6 @@
 """Launch and supervise the player window process (castd.player_app)."""
 import os
+import socket
 import sys
 
 from gi.repository import Gio, GLib
@@ -28,7 +29,10 @@ class Player:
         if self.fullscreen:
             argv.append("--fullscreen")
         argv += ["--audio", self.audio]
-        if self.port:
+        rtp_sock = self._bind_rtp()
+        if rtp_sock:
+            argv += ["--rtp-fd", "3"]
+        elif self.port:
             argv += ["--port", str(self.port)]
         if self.uibc:
             argv += ["--uibc", f"{self.uibc[0]}:{self.uibc[1]}"]
@@ -41,10 +45,36 @@ class Player:
             | Gio.SubprocessFlags.STDIN_PIPE)
         launcher.set_cwd(PROJECT_ROOT)
         launcher.setenv("PYTHONPATH", PROJECT_ROOT, True)
-        self.proc = launcher.spawnv(argv)
+        if rtp_sock:
+            launcher.take_fd(os.dup(rtp_sock.fileno()), 3)
+        try:
+            self.proc = launcher.spawnv(argv)
+        finally:
+            if rtp_sock:
+                rtp_sock.close()  # the window holds its own copy now
         self._read_output(Gio.DataInputStream.new(self.proc.get_stdout_pipe()))
         self.proc.wait_async(None, self._exited)
         self.log(f"player: started (pid {self.proc.get_identifier()})")
+
+    def _bind_rtp(self):
+        """Open the RTP port here, before SETUP/PLAY, and hand it to the window.
+
+        The window takes a second or so to start (Python, GTK, GStreamer). If the
+        phone's first packets reach a port nobody has opened yet, the laptop answers
+        "port unreachable" and Xiaomi phones end the cast on the spot. A socket that
+        is already bound just queues the packets until the window reads them."""
+        if not self.port:
+            return None
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            sock.bind(("0.0.0.0", self.port))
+        except OSError as e:
+            sock.close()
+            self.log(f"player: could not open UDP port {self.port} early ({e}); "
+                     "the window will open it")
+            return None
+        return sock
 
     def _read_output(self, stream):
         def got_line(s, res):

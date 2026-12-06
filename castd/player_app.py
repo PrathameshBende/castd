@@ -61,7 +61,7 @@ def first_available(names):
     return None
 
 
-def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"):
+def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac", rtp_fd=None):
     """Return (pipeline, decoder name). The video branch goes to the caller's sink.
 
     A/V sync: both sinks play by timestamp against the pipeline clock, so audio
@@ -83,7 +83,7 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"
     convert = "glupload ! glcolorconvert" if gl else "videoconvert"
     s = "true" if sync else "false"
     desc = (
-        f"udpsrc port={port} buffer-size=4194304 "
+        f"udpsrc name=rtpsrc port={port} buffer-size=4194304 "
         "caps=\"application/x-rtp,media=video,clock-rate=90000,encoding-name=MP2T\" "
         f"! rtpjitterbuffer name=jbuf latency={latency_ms} drop-on-latency=true "
         # rec_tee: the raw stream for recordings (castd/capture.py)
@@ -112,6 +112,8 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"
                  "max-size-bytes=0 leaky=downstream "
                  f"! {parse}{adec} ! audioconvert ! audioresample ! {asink} name=asink ")
     pipeline = Gst.parse_launch(desc)
+    if rtp_fd is not None:  # the daemon opened the port before PLAY (castd/player.py)
+        pipeline.get_by_name("rtpsrc").set_property("socket", Gio.Socket.new_from_fd(rtp_fd))
     if os.environ.get("CASTD_MUTE") and pipeline.get_by_name("asink"):
         pipeline.get_by_name("asink").set_property("mute", True)  # tests: silent, same timing
     aq = pipeline.get_by_name("aqueue")
@@ -229,7 +231,8 @@ class PlayerApp(Gtk.Application):
             self.pipeline, vdec = build_pipeline(self.args.port, self.args.latency, sink,
                                                  gl=not self.args.no_gl,
                                                  sync=not self.args.no_sync,
-                                                 audio=self.args.audio)
+                                                 audio=self.args.audio,
+                                                 rtp_fd=self.args.rtp_fd)
         except (GLib.Error, RuntimeError) as e:
             print(f"castd-player: {e}", file=sys.stderr)
             self.exit_code = 2
@@ -610,6 +613,7 @@ def main():
     ap = argparse.ArgumentParser(prog="castd-player")
     ap.add_argument("--title", default="Phone")
     ap.add_argument("--port", type=int, default=wfd.RTP_PORT)
+    ap.add_argument("--rtp-fd", type=int, help="an already bound UDP socket to read from")
     ap.add_argument("--latency", type=int, default=80, help="jitter buffer in ms")
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--audio", choices=["aac", "lpcm", "none"], default="aac",

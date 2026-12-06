@@ -179,6 +179,8 @@ class WfdSession:
             self._reply(req, body=body)
         elif m == "SET_PARAMETER":
             params = dict(re.findall(r"^([\w\-]+):\s*(.*?)\s*$", req.body, re.M))
+            if "wfd_presentation_URL" not in params and params:  # M4 is summarized below
+                self.log("rtsp: phone sets " + "; ".join(f"{k}: {v}" for k, v in params.items()))
             self._update_uibc(params)
             if "wfd_presentation_URL" in params:  # M4
                 self.url = params["wfd_presentation_URL"].split()[0]

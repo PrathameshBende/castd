@@ -13,6 +13,7 @@ pattern (moving ball + clock) with ticking audio as H.264/AAC in MPEG-TS/RTP.
 Exit code 0 when the session ran and ended as asked, 1 otherwise.
 """
 import argparse
+import errno
 import re
 import select
 import socket
@@ -30,6 +31,30 @@ from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 # Every progressive CEA mode castd advertises (castd/wfd.py; interlaced ones are
 # skipped: phones don't send them). name -> (width, height, fps, wfd_video_formats)
 CEA_INTERLACED = {2, 4, 9, 14}
+
+
+SSRC = 0x0CA57D
+PROBE_PACKETS = 5
+
+
+def receiver_port_open(host, port, count=PROBE_PACKETS, gap=0.04):
+    """Send the first packets the way Xiaomi phones do, from a connected UDP socket.
+    If nothing has the receiver's port open yet, the receiver answers "port
+    unreachable" and the socket reports ECONNREFUSED; those phones then end the
+    cast on the spot. The packets carry MPEG-TS null packets, which the receiver
+    discards."""
+    null_ts = b"\x47\x1f\xff\x10" + b"\xff" * 184
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, port))
+        for seq in range(count):
+            s.send(struct.pack(">BBHII", 0x80, 33, seq, 90000, SSRC) + null_ts)
+            time.sleep(gap)
+        return s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != errno.ECONNREFUSED
+    except ConnectionRefusedError:
+        return False
+    finally:
+        s.close()
 
 
 def _modes():
@@ -97,7 +122,8 @@ class Sender:
             + f"! videoconvert ! {venc} name=venc {venc_opts} "
             "! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 "
             "! queue ! mpegtsmux name=mux alignment=7 "
-            f"! rtpmp2tpay ! udpsink host={host} port={port} sync=false "
+            f"! rtpmp2tpay ssrc={SSRC} seqnum-offset={PROBE_PACKETS} "
+            f"! udpsink host={host} port={port} sync=false "
             "audiotestsrc is-live=true wave=ticks volume=0.4 "
             f"! audioconvert ! audio/x-raw,rate=48000,channels=2 ! {aenc} ! aacparse "
             "! queue ! mux."
@@ -164,7 +190,7 @@ class LpcmSender:
         self.mux = TsMux()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.dest = (host, port)
-        self.seq = 0
+        self.seq = PROBE_PACKETS
         self.lock = threading.Lock()
         self.running = False
         self.last_psi = 0
@@ -181,7 +207,7 @@ class LpcmSender:
         for i in range(0, len(packets), 7):
             payload = b"".join(packets[i:i + 7])
             rtp = struct.pack(">BBHII", 0x80, 33, self.seq & 0xFFFF,
-                              self._clock90() & 0xFFFFFFFF, 0x0CA57D) + payload
+                              self._clock90() & 0xFFFFFFFF, SSRC) + payload
             self.seq += 1
             self.sock.sendto(rtp, self.dest)
 
@@ -428,6 +454,18 @@ def run(args):
             raise RuntimeError(f"expected PLAY with our session, got {first} {h}")
         r.reply(h, f"Session: {SESSION}\r\n")
 
+        if not args.no_port_check and not receiver_port_open(peer[0], rtp_port):
+            log(f"{peer[0]}:{rtp_port} is closed (port unreachable): ending the cast")
+            r.request("SET_PARAMETER", body="wfd_trigger_method: TEARDOWN\r\n")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                msg = r.read(1)
+                if msg and msg[0].startswith("TEARDOWN"):
+                    r.reply(msg[1])
+                    break
+            log(f"session failed: receiver port closed at PLAY; {stats}")
+            return 1
+
         if args.audio == "lpcm":
             sender = LpcmSender(peer[0], rtp_port, width, height, fps, aspect=args.aspect)
         else:
@@ -519,6 +557,9 @@ def main():
                     help="take castd's input offer (UIBC) and listen for input on PORT")
     ap.add_argument("--uibc-enable-after", type=float, default=0, metavar="S",
                     help="start with input switched off, switch it on S seconds in")
+    ap.add_argument("--no-port-check", action="store_true",
+                    help="don't end the cast when the receiver's RTP port is closed at PLAY "
+                         "(Xiaomi phones do)")
     ap.add_argument("--no-request", action="store_true",
                     help="don't call DevRequest; just wait for castd to connect")
     args = ap.parse_args()
