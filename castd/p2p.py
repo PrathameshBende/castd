@@ -42,11 +42,20 @@ class P2PController:
                                             accept() or reject()
     on_connected(ifname, source_ip, name)   group is up and has an address
     on_disconnected(reason)                 group went away
+    on_request_cancelled(name)              the phone gave up before we answered
+    on_lost(reason)                         Wi-Fi went away (radio off, sleep,
+                                            wpa_supplicant restart); call start()
+                                            again later
     """
 
-    def __init__(self, device_name, on_request, on_connected, on_disconnected, log=print):
+    def __init__(self, device_name, on_request, on_connected, on_disconnected, log=print,
+                 on_request_cancelled=None, on_lost=None):
+        self.on_lost = on_lost or (lambda reason: None)
+        self.wpa_subscription = None
+        self.wpa_watch = None
         self.device_name = device_name
         self.on_request = on_request
+        self.on_request_cancelled = on_request_cancelled or (lambda name: None)
         self.on_connected = on_connected
         self.on_disconnected = on_disconnected
         self.log = log
@@ -102,17 +111,45 @@ class P2PController:
         self._configure_wpa()
         self.subscription = self.bus.signal_subscribe(
             WPA, P2P, None, self.iface_path, None, Gio.DBusSignalFlags.NONE, self._on_signal)
+        # Wi-Fi off / suspend: NM has wpa_supplicant drop the interface.
+        self.wpa_subscription = self.bus.signal_subscribe(
+            WPA, WPA, "InterfaceRemoved", WPA_PATH, None, Gio.DBusSignalFlags.NONE,
+            lambda *a: self._on_interface_removed(a[5].unpack()[0]))
+        self.wpa_watch = Gio.bus_watch_name_on_connection(
+            self.bus, WPA, Gio.BusNameWatcherFlags.NONE, None,
+            lambda *_: self._lost("wpa_supplicant stopped"))
         self.watchdog = GLib.timeout_add_seconds(3, self._ensure_ies)
         self.log(f"p2p: ready on {self.ifname} as '{self.device_name}'")
 
-    def stop(self):
-        self.discoverable = False
+    def _unsubscribe(self):
         if getattr(self, "watchdog", None):
             GLib.source_remove(self.watchdog)
             self.watchdog = None
-        if self.subscription is not None:
-            self.bus.signal_unsubscribe(self.subscription)
-            self.subscription = None
+        for attr in ("subscription", "wpa_subscription"):
+            if getattr(self, attr) is not None:
+                self.bus.signal_unsubscribe(getattr(self, attr))
+                setattr(self, attr, None)
+        if self.wpa_watch is not None:
+            Gio.bus_unwatch_name(self.wpa_watch)
+            self.wpa_watch = None
+
+    def _on_interface_removed(self, path):
+        if path == self.iface_path:
+            self._lost("Wi-Fi was turned off")
+
+    def _lost(self, reason):
+        """Our wpa_supplicant interface is gone: nothing to restore, just report it."""
+        if not self.iface_path:
+            return
+        self.log(f"p2p: lost Wi-Fi Direct: {reason}")
+        self._unsubscribe()
+        self.iface_path = None
+        self.group, self.connecting, self.pending_peer = None, False, None
+        self.on_lost(reason)
+
+    def stop(self):
+        self.discoverable = False
+        self._unsubscribe()
         self._nmcli_sync("connection", "down", NM_CONNECTION)
         self._nmcli_sync("connection", "delete", NM_CONNECTION)
         if not self.iface_path:
@@ -288,6 +325,14 @@ class P2PController:
         elif member in ("GONegotiationFailure", "GroupFormationFailure", "WpsFailed"):
             if self.connecting:
                 self._connect_failed(member)
+        elif member in ("DeviceLost", "ProvisionDiscoveryFailure"):
+            # The phone stopped asking (user cancelled, or it gave up waiting)
+            # while our prompt was still open.
+            peer = p[0]
+            if peer == self.pending_peer and not (self.connecting or self.group):
+                self.pending_peer = None
+                self.log(f"p2p: the phone withdrew its request ({member})")
+                self.on_request_cancelled(peer)
 
     def _group_started(self, info):
         if info.get("role") != "client":

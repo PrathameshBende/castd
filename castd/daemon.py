@@ -24,7 +24,7 @@ BUS_NAME = "local.castd"
 OBJECT_PATH = "/local/castd"
 INTERFACE = "local.castd.Daemon"
 REQUEST_TIMEOUT = 30   # seconds to wait for the user to accept a phone
-RETRY_SECONDS = 15     # retry interval when Wi-Fi Direct isn't available
+RETRY_SECONDS = 5      # retry interval when Wi-Fi Direct isn't available
 
 INTROSPECTION_TEMPLATE = f"""
 <node>
@@ -52,6 +52,10 @@ INTROSPECTION_TEMPLATE = f"""
 DEV_METHODS = """<method name="DevRequest">
       <arg type="s" name="name" direction="in"/><arg type="s" name="host" direction="in"/>
       <arg type="q" name="port" direction="in"/><arg type="b" direction="out"/>
+    </method>
+    <method name="DevRadio"><arg type="b" name="on" direction="in"/></method>
+    <method name="DevCancel">
+      <arg type="s" name="name" direction="in"/><arg type="b" direction="out"/>
     </method>"""
 INTROSPECTION = INTROSPECTION_TEMPLATE.replace("{dev}", "")
 
@@ -144,6 +148,16 @@ class Daemon:
             ok = self.state == "idle" and self.p2p.request(*params.unpack())
             invocation.return_value(GLib.Variant("(b)", (bool(ok),)))
             return
+        elif method == "DevRadio" and self.dev:
+            on = params.unpack()[0]
+            if self.p2p:
+                self.p2p.set_radio(on)
+            else:
+                DevP2P.radio_on = on
+        elif method == "DevCancel" and self.dev and self.p2p:
+            ok = self.p2p.cancel(params.unpack()[0])
+            invocation.return_value(GLib.Variant("(b)", (bool(ok),)))
+            return
         invocation.return_value(None)
 
     def on_prompter_gone(self, _conn, name):
@@ -180,8 +194,9 @@ class Daemon:
     def start_p2p(self):
         cls = DevP2P if self.dev else P2PController
         self.p2p = cls(self.config.get("device-name"), self.on_request,
-                                 self.on_connected, self.on_disconnected,
-                                 log=lambda m: log(m))
+                       self.on_connected, self.on_disconnected,
+                       log=lambda m: log(m), on_request_cancelled=self.on_request_cancelled,
+                       on_lost=self.on_p2p_lost)
         try:
             self.p2p.start()
         except (P2PError, GLib.Error) as e:
@@ -194,6 +209,43 @@ class Daemon:
         self.set_state("idle")
         self.apply_enabled()
         return False
+
+    def on_p2p_lost(self, reason):
+        """Wi-Fi went away (radio off, suspend): drop everything and retry."""
+        if self.request:
+            _, tid = self.request
+            if tid:
+                GLib.source_remove(tid)
+            self.request = None
+        if self.session:
+            self.session.stop(teardown=False)
+            self.session = None
+        self.stop_player()
+        self.p2p = None
+        self.peer_name = self.resolution = ""
+        self.set_state("error", f"{reason}; castd will resume when Wi-Fi is back")
+        GLib.timeout_add_seconds(RETRY_SECONDS, self.start_p2p)
+
+    # ---- suspend ----------------------------------------------------------------------
+    def watch_sleep(self):
+        """End a cast cleanly before the PC sleeps (the link dies anyway)."""
+        try:
+            system = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error:
+            return
+        system.signal_subscribe("org.freedesktop.login1", "org.freedesktop.login1.Manager",
+                                "PrepareForSleep", "/org/freedesktop/login1", None,
+                                Gio.DBusSignalFlags.NONE, self.on_prepare_for_sleep)
+
+    def on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        going = params.unpack()[0]
+        if going:
+            log("the PC is going to sleep")
+            self.end_session("the PC is going to sleep")
+        else:
+            log("the PC woke up")
+            if self.p2p and self.config.get("enabled"):
+                self.p2p.set_discoverable(True)
 
     def accept_mode(self):
         return self.accept_override or self.config.get("accept-mode")
@@ -213,6 +265,18 @@ class Daemon:
         self.set_state("request")
         self.conn.emit_signal(None, OBJECT_PATH, INTERFACE, "ConnectionRequest",
                               GLib.Variant("(s)", (name,)))
+
+    def on_request_cancelled(self, peer):
+        """The phone gave up while we were asking: close the prompt."""
+        if not self.request or self.request[0] != peer:
+            return
+        _, tid = self.request
+        if tid:
+            GLib.source_remove(tid)
+        self.request = None
+        log(f"{self.peer_name or 'the phone'} withdrew its request")
+        self.peer_name = ""
+        self.set_state("idle")
 
     def on_request_timeout(self):
         log("connection request timed out")
@@ -331,6 +395,8 @@ class Daemon:
         for sig in (signal.SIGINT, signal.SIGTERM):
             GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, self.quit)
         GLib.idle_add(self.start_p2p)
+        if not self.dev:
+            self.watch_sleep()
         self.loop.run()
         Gio.bus_unown_name(owner)
 

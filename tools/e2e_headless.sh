@@ -9,6 +9,9 @@
 #
 #   tools/e2e_headless.sh                       # accept, 1080p60, 20 s
 #   ANSWER=decline tools/e2e_headless.sh
+#   ANSWER=none tools/e2e_headless.sh           # phone gives up while the prompt is open
+#   RADIO=1 tools/e2e_headless.sh               # Wi-Fi off mid-cast, back on, cast again
+#   DELAY=1 [LATENCY_MS=80] tools/e2e_headless.sh  # measure screen-to-screen delay
 #   MODE=720p30 DURATION=40 END=hangup tools/e2e_headless.sh
 #
 # Results (logs, screenshot) go to $OUT (default: a new temp dir).
@@ -61,6 +64,10 @@ trap cleanup EXIT
 gsettings set org.gnome.shell enabled-extensions "['castd-e2e@local', 'castd@local']"
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell.extensions.castd accept-mode ask
+if [[ "${DELAY:-}" == 1 ]]; then
+  gsettings set org.gnome.shell.extensions.castd start-fullscreen true
+  [[ -n "${LATENCY_MS:-}" ]] && gsettings set org.gnome.shell.extensions.castd latency-ms "$LATENCY_MS"
+fi
 
 gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800 \
   --wayland-display "$DISPLAY_NAME" > "$OUT/shell.log" 2>&1 & pids+=($!)
@@ -92,16 +99,31 @@ state_is() { [[ "$(prop State)" == "$1" ]]; }
 wait_for 30 shell_ready \
   || fail "test shell did not start (see shell.log)"
 
-WAYLAND_DISPLAY="$DISPLAY_NAME" GDK_BACKEND=wayland PYTHONUNBUFFERED=1 \
+CASTD_MUTE=1 WAYLAND_DISPLAY="$DISPLAY_NAME" GDK_BACKEND=wayland PYTHONUNBUFFERED=1 \
   python3 "$REPO/castd-daemon.py" --dev --rtp-port "$RTP_PORT" > "$OUT/daemon.log" 2>&1 & pids+=($!)
 wait_for 15 grep -q "prompter registered" "$OUT/daemon.log" \
   || fail "the extension did not register with castd (see daemon.log)"
 
-python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" \
+giveup=(); [[ "$ANSWER" == none ]] && giveup=(--give-up-after 4)
+[[ "${DELAY:-}" == 1 ]] && giveup+=(--clock-code)
+python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" "${giveup[@]}" \
   --duration "$DURATION" --end "$END" --keepalive 8 > "$OUT/phone.log" 2>&1 &
 phone=$!; pids+=($phone)
 wait_for 10 state_is request || fail "castd did not ask (state $(prop State))"
 
+prompt_open() {
+  [[ "$(shell_eval "String(E2EMain.messageTray.getSources().flatMap(s => s.notifications).some(n => /wants to share/.test(n.title)))")" == '"true"' ]]
+}
+if [[ "$ANSWER" == none ]]; then
+  prompt_open || fail "no connection prompt in the shell"
+  phone_status=0; wait "$phone" || phone_status=$?
+  grep -E "gave up" "$OUT/phone.log" || true
+  [[ $phone_status -eq 0 ]] || fail "the phone's request was not withdrawn"
+  wait_for 3 state_is idle || fail "castd did not go back to idle"
+  sleep 0.5
+  prompt_open && fail "the prompt stayed open after the phone gave up"
+  echo "PASS: phone gave up, prompt closed, castd idle"; exit 0
+fi
 label=Accept; [[ "$ANSWER" == decline ]] && label=Decline
 clicked="$(shell_eval "(() => { const n = E2EMain.messageTray.getSources().flatMap(s => s.notifications).find(n => n.actions.some(a => a.label === '$label')); if (!n) return 'no prompt'; n.actions.find(a => a.label === '$label').activate(); return n.title; })()")"
 echo "prompt: $clicked -> $label"
@@ -114,6 +136,35 @@ if [[ "$ANSWER" == decline ]]; then
 fi
 
 wait_for 20 state_is mirroring || fail "never reached mirroring (state $(prop State))"
+
+if [[ "${RADIO:-}" == 1 ]]; then
+  radio() { gdbus call --session --dest local.castd --object-path /local/castd \
+    --method local.castd.Daemon.DevRadio "$1" >/dev/null; }
+  sleep 3
+  radio false
+  wait_for 5 state_is error || fail "Wi-Fi off: state $(prop State), expected error"
+  echo "Wi-Fi off: $(prop Error)"
+  wait "$phone" || true
+  grep -E "failed|ended" "$OUT/phone.log" | tail -1
+  no_player() { ! pgrep -f "^[^ ]*python3 -m castd.player_app --title Dummy" >/dev/null; }
+  wait_for 3 no_player || fail "the player window stayed open"
+  sleep 6
+  state_is error || fail "came back while Wi-Fi was still off"
+  radio true
+  wait_for 12 state_is idle || fail "did not recover after Wi-Fi came back (state $(prop State))"
+  echo "Wi-Fi back: castd idle again"
+  gsettings set org.gnome.shell.extensions.castd accept-mode always
+  python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode 720p30 --duration 6 \
+    > "$OUT/phone2.log" 2>&1 || fail "second cast after Wi-Fi came back failed"
+  grep -E "ended cleanly" "$OUT/phone2.log"
+  echo "PASS: recovered from Wi-Fi off/on"; exit 0
+fi
+if [[ "${DELAY:-}" == 1 ]]; then
+  sleep 3
+  shell_eval "E2EMain.overview.hide()" >/dev/null
+  sleep 1.5
+  python3 "$REPO/tools/measure_delay.py" 20 | tee "$OUT/delay.txt"
+fi
 sleep $(( DURATION / 2 ))
 gdbus call --session --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot \
   --method org.gnome.Shell.Screenshot.Screenshot false false "$OUT/screenshot.png" >/dev/null || true

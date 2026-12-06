@@ -8,6 +8,7 @@ closing the window ends the session. Exit code 0 = closed by the user,
 2 = playback error.
 """
 import argparse
+import os
 import signal
 import sys
 
@@ -72,6 +73,9 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True):
             # Phones timestamp audio unevenly. At the default 40 ms tolerances the
             # sink keeps "correcting" (skipping / inserting silence), which is
             # heard as stutter once sync is on. Tolerate 200 ms instead.
+            # Keep the default clock slaving ("skew"): "resample" removed two small
+            # (~100 ms) corrections at startup but, when audio arrives late at the
+            # start, computes a wild rate and stalls for seconds (tested 2026-12-06).
             asink = (f"pulsesink buffer-time=100000 latency-time=10000 sync={s} "
                      "alignment-threshold=200000000 drift-tolerance=200000")
         else:
@@ -81,6 +85,8 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True):
                  "max-size-bytes=0 leaky=downstream "
                  f"! aacparse ! {adec} ! audioconvert ! audioresample ! {asink} name=asink ")
     pipeline = Gst.parse_launch(desc)
+    if os.environ.get("CASTD_MUTE") and pipeline.get_by_name("asink"):
+        pipeline.get_by_name("asink").set_property("mute", True)  # tests: silent, same timing
     branches = {"video/x-h264": pipeline.get_by_name("vqueue"),
                 "audio/mpeg": pipeline.get_by_name("aqueue")}
     pipeline.get_by_name("demux").connect("pad-added", on_demux_pad, branches)

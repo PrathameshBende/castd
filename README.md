@@ -79,7 +79,9 @@ tools/e2e_headless.sh              # full end-to-end test without a phone (see b
 
 **Dummy phone.** `tools/dummy_phone.py` is a software Miracast source: it plays the phone's side after pairing (same message order as the Xiaomi), streams a test pattern with a clock and ticking audio, and can end the session by stopping (TEARDOWN), hanging up, or waiting for castd. Wi-Fi Direct can't be faked with one radio, so `castd-daemon.py --dev` replaces it: the dummy phone asks to connect over D-Bus (`DevRequest`) instead of a radio.
 
-**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline`, `MODE=720p30|1080p30|1080p60`, `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`.
+**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline|none` (none: the phone gives up while the prompt is open), `RADIO=1` (Wi-Fi off mid-cast, back on, cast again), `DELAY=1` (measure screen-to-screen delay), `MODE=720p30|1080p30|1080p60`, `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`. Test audio is muted. Audio timing varies between runs, so judge audio changes over several runs.
+
+**Delay.** `tools/measure_delay.py` reads a clock the dummy phone draws as squares (`--clock-code`) back from screenshots of castd's window. With the defaults, phone frame to PC screen is about 350 ms in the test setup (castd's own buffering: 200 ms).
 
 Layout: `castd/` daemon and player, `castd@local/` GNOME extension, `data/` schema, D-Bus policy and service unit, `tools/` dummy phone and e2e test, `spike/` the original proof of concept.
 
@@ -87,4 +89,6 @@ Layout: `castd/` daemon and player, `castd@local/` GNOME extension, `data/` sche
 
 - Receives only (the PC can't cast to a TV), H.264 + AAC, no touch-back (UIBC) and no HDCP-protected content
 - One phone at a time
+- Audio can make one small correction (~0.1 s) in the first seconds of a cast
+- Wi-Fi off/on and suspend recovery are tested with the dummy phone only so far
 - Tested with Xiaomi HyperOS; other phones should work if they speak standard Miracast, reports welcome

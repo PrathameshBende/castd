@@ -41,10 +41,28 @@ def first_element(names):
     return next((n for n in names if Gst.ElementFactory.find(n)), None)
 
 
+CODE_BITS = 24
+
+
+def draw_clock_code(_overlay, cr, _timestamp, _duration):
+    """Draw the wall clock (ms, low 24 bits) as a row of squares along the bottom
+    of the frame: white = 1, grey = 0. tools/measure_delay.py reads it back from
+    screenshots of castd's window to get the true screen-to-screen delay."""
+    ms = int(time.time() * 1000) & ((1 << CODE_BITS) - 1)
+    target = cr.get_target()
+    w, h = target.get_width(), target.get_height()
+    size = w / CODE_BITS
+    for i in range(CODE_BITS):
+        bit = (ms >> (CODE_BITS - 1 - i)) & 1
+        cr.set_source_rgb(*(1, 1, 1) if bit else (0.3, 0.3, 0.3))
+        cr.rectangle(i * size, h - size, size, size)
+        cr.fill()
+
+
 class Sender:
     """GStreamer pipeline: test video + audio -> H.264/AAC -> MPEG-TS -> RTP/UDP."""
 
-    def __init__(self, host, port, width, height, fps):
+    def __init__(self, host, port, width, height, fps, clock_code=False):
         venc = first_element(["nvh264enc", "x264enc", "openh264enc"])
         aenc = first_element(["fdkaacenc", "avenc_aac", "voaacenc"])
         if not venc or not aenc:
@@ -58,7 +76,8 @@ class Sender:
             f"videotestsrc is-live=true pattern=ball "
             f"! video/x-raw,width={width},height={height},framerate={fps}/1 "
             "! timeoverlay font-desc=\"Sans 48\" halignment=center valignment=center "
-            f"! videoconvert ! {venc} name=venc {venc_opts} "
+            + ("! videoconvert ! cairooverlay name=code " if clock_code else "")
+            + f"! videoconvert ! {venc} name=venc {venc_opts} "
             "! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 "
             "! queue ! mpegtsmux name=mux alignment=7 "
             f"! rtpmp2tpay ! udpsink host={host} port={port} sync=false "
@@ -68,6 +87,8 @@ class Sender:
         )
         self.pipeline = Gst.parse_launch(desc)
         self.venc = self.pipeline.get_by_name("venc")
+        if clock_code:
+            self.pipeline.get_by_name("code").connect("draw", draw_clock_code)
         self.encoder = venc
 
     def start(self):
@@ -150,7 +171,7 @@ def run(args):
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", args.port))
     srv.listen(1)
-    srv.settimeout(args.accept_timeout)
+    srv.settimeout(args.give_up_after or args.accept_timeout)
 
     if not args.no_request:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION)
@@ -169,6 +190,14 @@ def run(args):
     try:
         conn, peer = srv.accept()
     except socket.timeout:
+        if args.give_up_after:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+            ok = bus.call_sync("local.castd", "/local/castd", "local.castd.Daemon", "DevCancel",
+                               GLib.Variant("(s)", (args.name,)), None,
+                               Gio.DBusCallFlags.NO_AUTO_START, 5000, None).unpack()[0]
+            log(f"gave up waiting after {args.give_up_after:g} s; castd "
+                + ("closed its prompt" if ok else "had no open request"))
+            return 0 if ok else 1
         log("castd never connected (declined, or the prompt timed out)")
         return 1
     srv.close()
@@ -220,7 +249,7 @@ def run(args):
             raise RuntimeError(f"expected PLAY with our session, got {first} {h}")
         r.reply(h, f"Session: {SESSION}\r\n")
 
-        sender = Sender(peer[0], rtp_port, width, height, fps)
+        sender = Sender(peer[0], rtp_port, width, height, fps, clock_code=args.clock_code)
         sender.start()
         log(f"streaming {args.mode} ({sender.encoder}) to {peer[0]}:{rtp_port}")
 
@@ -286,6 +315,10 @@ def main():
     ap.add_argument("--keepalive", type=float, default=50, help="keep-alive interval, s")
     ap.add_argument("--accept-timeout", type=float, default=45,
                     help="how long to wait for castd to connect, s")
+    ap.add_argument("--clock-code", action="store_true",
+                    help="draw the wall clock as squares (for tools/measure_delay.py)")
+    ap.add_argument("--give-up-after", type=float, default=0,
+                    help="withdraw the request if castd hasn't connected after this many s")
     ap.add_argument("--no-request", action="store_true",
                     help="don't call DevRequest; just wait for castd to connect")
     args = ap.parse_args()
