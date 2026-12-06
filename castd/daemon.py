@@ -40,6 +40,7 @@ INTROSPECTION = f"""
     <method name="Reject"/>
     <method name="Disconnect"/>
     <method name="RegisterPrompter"/>
+    <method name="UnregisterPrompter"/>
     <signal name="ConnectionRequest"><arg type="s" name="peer_name"/></signal>
   </interface>
 </node>
@@ -126,6 +127,8 @@ class Daemon:
                 self.prompters[sender] = Gio.bus_watch_name_on_connection(
                     conn, sender, Gio.BusNameWatcherFlags.NONE, None, self.on_prompter_gone)
                 log(f"prompter registered ({sender})")
+        elif method == "UnregisterPrompter":
+            self.on_prompter_gone(conn, sender)
         invocation.return_value(None)
 
     def on_prompter_gone(self, _conn, name):
@@ -133,6 +136,8 @@ class Daemon:
         if watch:
             Gio.bus_unwatch_name(watch)
             log(f"prompter gone ({name})")
+        if not self.prompters and self.request:
+            self.reject_request()  # nobody left to answer the prompt
 
     # ---- settings -------------------------------------------------------------------------
     def on_setting_changed(self, key):

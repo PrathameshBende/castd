@@ -75,7 +75,35 @@ if [[ "$(nmcli radio wifi)" != "enabled" ]]; then
   [[ "${ans:-y}" =~ ^[Yy] ]] && nmcli radio wifi on
 fi
 
-# ---- 6. background service ---------------------------------------------------
+# ---- 6. GNOME Shell extension (Quick Settings toggle, connection prompts) ----
+EXT_UUID="castd@local"
+EXT_DIR="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
+say "Installing the GNOME Shell extension"
+ext_new=0
+[[ -d "$EXT_DIR" ]] || ext_new=1
+rm -rf "$EXT_DIR"
+mkdir -p "$EXT_DIR/schemas"
+cp "$REPO_DIR/$EXT_UUID/"*.js "$REPO_DIR/$EXT_UUID/metadata.json" "$EXT_DIR/"
+cp "$REPO_DIR/data/org.gnome.shell.extensions.castd.gschema.xml" "$EXT_DIR/schemas/"
+glib-compile-schemas "$EXT_DIR/schemas"
+# A running Shell only knows extensions it saw at login; for a new one, put it
+# in the enabled list so it loads at the next login.
+if ! gnome-extensions enable "$EXT_UUID" 2>/dev/null; then
+  python3 - "$EXT_UUID" <<'PY'
+import sys
+from gi.repository import Gio
+s = Gio.Settings.new("org.gnome.shell")
+uuid = sys.argv[1]
+on = s.get_strv("enabled-extensions")
+if uuid not in on:
+    s.set_strv("enabled-extensions", on + [uuid])
+off = s.get_strv("disabled-extensions")
+if uuid in off:
+    s.set_strv("disabled-extensions", [u for u in off if u != uuid])
+PY
+fi
+
+# ---- 7. background service ---------------------------------------------------
 say "Installing the systemd user service"
 mkdir -p "$UNIT_DIR"
 sed "s|@APP_DIR@|$APP_DIR|g" "$REPO_DIR/data/castd.service" > "$UNIT_DIR/castd.service"
@@ -87,3 +115,7 @@ name="$(gsettings get org.gnome.shell.extensions.castd device-name 2>/dev/null |
 [[ -z "$name" ]] && name="$(hostname -s)"
 say "castd is running. Open Cast on your phone and look for \"$name\"."
 say "Logs: journalctl --user -u castd -f"
+if ((ext_new)); then
+  warn "Log out and back in once to load the GNOME extension (Wayland can't reload the Shell)."
+  warn "Until then castd accepts phones without asking."
+fi

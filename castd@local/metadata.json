@@ -1,0 +1,9 @@
+{
+  "uuid": "castd@local",
+  "name": "castd",
+  "description": "Wireless display receiver for GNOME. Mirror an Android phone or tablet to this PC over Miracast, with a Quick Settings toggle and connection prompts.",
+  "shell-version": ["47", "48", "49", "50"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 1,
+  "settings-schema": "org.gnome.shell.extensions.castd"
+}
