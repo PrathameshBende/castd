@@ -6,8 +6,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$HOME/.local/share/castd/app"
 SCHEMA_DIR="$HOME/.local/share/glib-2.0/schemas"
 UNIT_DIR="$HOME/.config/systemd/user"
-POLICY=/etc/dbus-1/system.d/castd.conf
-GROUP=castd
+POLICY="/etc/dbus-1/system.d/castd-$USER.conf"
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
@@ -56,20 +55,19 @@ cp "$REPO_DIR/data/org.gnome.shell.extensions.castd.gschema.xml" "$SCHEMA_DIR/"
 glib-compile-schemas "$SCHEMA_DIR"
 
 # ---- 4. permission to use wpa_supplicant's Wi-Fi Direct API ---------------
-relogin=0
-if ! cmp -s "$REPO_DIR/data/castd-dbus.conf" "$POLICY" 2>/dev/null \
-   || ! getent group "$GROUP" >/dev/null || ! id -nG "$USER" | grep -qw "$GROUP"; then
-  say "Setting up Wi-Fi Direct access (needs sudo once)"
-  getent group "$GROUP" >/dev/null || sudo groupadd --system "$GROUP"
-  if ! id -nG "$USER" | grep -qw "$GROUP"; then
-    sudo usermod -aG "$GROUP" "$USER"
-    relogin=1
-  fi
-  sudo install -m 0644 "$REPO_DIR/data/castd-dbus.conf" "$POLICY"
+policy_tmp="$(mktemp)"
+sed "s|@USER@|$USER|g" "$REPO_DIR/data/castd-dbus.conf" > "$policy_tmp"
+if ! cmp -s "$policy_tmp" "$POLICY" 2>/dev/null; then
+  say "Allowing $USER to use Wi-Fi Direct (needs sudo once)"
+  sudo install -m 0644 "$policy_tmp" "$POLICY"
   sudo systemctl reload dbus-broker.service 2>/dev/null || sudo systemctl reload dbus.service || true
 fi
-# Group membership only applies to new logins.
-if ! id -nG | grep -qw "$GROUP"; then relogin=1; fi
+rm -f "$policy_tmp"
+# Clean up the group-based setup from earlier versions.
+if [[ -f /etc/dbus-1/system.d/castd.conf ]]; then
+  sudo rm -f /etc/dbus-1/system.d/castd.conf
+  getent group castd >/dev/null && sudo groupdel castd 2>/dev/null || true
+fi
 
 # ---- 5. Wi-Fi radio --------------------------------------------------------
 if [[ "$(nmcli radio wifi)" != "enabled" ]]; then
@@ -83,10 +81,9 @@ mkdir -p "$UNIT_DIR"
 sed "s|@APP_DIR@|$APP_DIR|g" "$REPO_DIR/data/castd.service" > "$UNIT_DIR/castd.service"
 systemctl --user daemon-reload
 systemctl --user enable castd.service >/dev/null
-if ((relogin)); then
-  warn "You were added to the '$GROUP' group. Log out and back in; castd then starts automatically."
-else
-  systemctl --user restart castd.service
-  say "castd is running. Open Cast on your phone and look for \"$(hostnamectl --pretty 2>/dev/null || hostname)\"."
-  say "Logs: journalctl --user -u castd -f"
-fi
+systemctl --user restart castd.service
+name="$(gsettings get org.gnome.shell.extensions.castd device-name 2>/dev/null | tr -d "'")"
+[[ -z "$name" ]] && name="$(hostnamectl --pretty 2>/dev/null)"
+[[ -z "$name" ]] && name="$(hostname -s)"
+say "castd is running. Open Cast on your phone and look for \"$name\"."
+say "Logs: journalctl --user -u castd -f"

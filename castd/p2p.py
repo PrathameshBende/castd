@@ -93,7 +93,7 @@ class P2PController:
             if "AccessDenied" in e.message or "not allowed" in e.message.lower():
                 raise P2PError(
                     "No permission to talk to wpa_supplicant. Run setup.sh (installs the "
-                    "castd D-Bus policy and adds you to the 'castd' group), then log out and in.")
+                    "castd D-Bus policy for your user).")
             raise P2PError(f"wpa_supplicant not reachable: {e.message}")
         self.iface_path, self.ifname = self._pick_interface(paths)
         self.nm_device = f"p2p-dev-{self.ifname}"
@@ -102,10 +102,14 @@ class P2PController:
         self._configure_wpa()
         self.subscription = self.bus.signal_subscribe(
             WPA, P2P, None, self.iface_path, None, Gio.DBusSignalFlags.NONE, self._on_signal)
+        self.watchdog = GLib.timeout_add_seconds(3, self._ensure_ies)
         self.log(f"p2p: ready on {self.ifname} as '{self.device_name}'")
 
     def stop(self):
         self.discoverable = False
+        if getattr(self, "watchdog", None):
+            GLib.source_remove(self.watchdog)
+            self.watchdog = None
         if self.subscription is not None:
             self.bus.signal_unsubscribe(self.subscription)
             self.subscription = None
@@ -183,6 +187,20 @@ class P2PController:
 
     def _apply_ies(self):
         self._set(WPA_PATH, WPA, "WFDIEs", GLib.Variant("ay", wfd.device_info_ie()))
+
+    def _ensure_ies(self):
+        """Keep the Wi-Fi Display advertisement in place. NetworkManager clears it
+        when it tears down its wifi-p2p connection, a moment after GroupFinished,
+        and phones only list devices that advertise WFD. Runs every few seconds."""
+        if self.discoverable and not self.group and not self.connecting:
+            try:
+                if bytes(self._get(WPA_PATH, WPA, "WFDIEs")) != wfd.device_info_ie():
+                    self._apply_ies()
+                    self.log("p2p: Wi-Fi Display advertisement was cleared; restored it")
+                    self._find()
+            except GLib.Error as e:
+                self.log(f"p2p: could not check the advertisement: {e.message}")
+        return True
 
     def set_device_name(self, name):
         self.device_name = name
