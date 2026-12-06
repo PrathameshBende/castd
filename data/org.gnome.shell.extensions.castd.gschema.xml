@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.castd" path="/org/gnome/shell/extensions/castd/">
+    <key name="enabled" type="b">
+      <default>true</default>
+      <summary>Receive screen casts</summary>
+      <description>Show this PC as a wireless display to nearby phones and tablets.</description>
+    </key>
+    <key name="device-name" type="s">
+      <default>''</default>
+      <summary>Display name</summary>
+      <description>Name shown in the phone's Cast list. Empty uses this PC's name.</description>
+    </key>
+    <key name="accept-mode" type="s">
+      <choices>
+        <choice value="ask"/>
+        <choice value="always"/>
+      </choices>
+      <default>'ask'</default>
+      <summary>Accepting connections</summary>
+      <description>"ask" shows a prompt for each new connection; "always" accepts every request.</description>
+    </key>
+    <key name="start-fullscreen" type="b">
+      <default>false</default>
+      <summary>Open the mirroring window in fullscreen</summary>
+    </key>
+    <key name="latency-ms" type="i">
+      <range min="20" max="1000"/>
+      <default>80</default>
+      <summary>Network buffer (ms)</summary>
+      <description>Lower values reduce delay; raise it if the picture stutters.</description>
+    </key>
+  </schema>
+</schemalist>

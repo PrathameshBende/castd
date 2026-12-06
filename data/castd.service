@@ -1,0 +1,15 @@
+[Unit]
+Description=castd Miracast receiver
+Documentation=file://@APP_DIR@/README.md
+PartOf=graphical-session.target
+After=graphical-session.target NetworkManager.service
+
+[Service]
+Type=dbus
+BusName=local.castd
+ExecStart=/usr/bin/python3 @APP_DIR@/castd-daemon.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
