@@ -1,0 +1,90 @@
+# castd
+
+**Mirror your Android phone or tablet to a Fedora GNOME PC over Miracast.**
+
+Open **Cast** (Screen mirroring) on the phone, pick your PC, click **Accept** on the PC, and the phone's screen and sound appear in a window. No app on the phone, no cloud, no router needed: phone and PC talk directly over Wi-Fi Direct.
+
+Linux has had no maintained, desktop-integrated Miracast receiver; castd is one for GNOME on Wayland.
+
+---
+
+## Features
+
+- Works with the phone's built-in Cast / Screen mirroring (tested with Xiaomi HyperOS: Xiaomi 14 Civi)
+- Up to **1080p60** video with GPU decoding (NVIDIA NVDEC, VA-API, or software fallback) and AAC audio, kept in sync
+- **Quick Settings toggle** ("Mirroring") with status, Disconnect and Settings
+- **Accept / Decline prompt** for each phone; requests are declined automatically while the screen is locked
+- Runs as your user (no root at runtime); NetworkManager keeps managing your Wi-Fi
+- Doesn't need a Wi-Fi network: your PC can stay on Ethernet, the Wi-Fi card is only used for the direct link
+- Settings: display name, ask/always accept, fullscreen on start, network buffer (delay vs. smoothness)
+
+---
+
+## Requirements
+
+- Fedora 40+ (tested on Fedora 44), GNOME Shell 47–50 on Wayland
+- A Wi-Fi card that supports Wi-Fi Direct (P2P client), e.g. MediaTek MT7921, most Intel cards
+- Wi-Fi turned on (no network has to be joined)
+- GStreamer (tested with 1.28) with `gstreamer1-plugins-good`, `-bad-free` and `gstreamer1-plugin-gtk4` (setup.sh offers to install what's missing)
+
+---
+
+## Installation
+
+```bash
+git clone <this repo> castd && cd castd
+./setup.sh
+```
+
+`setup.sh` installs the app to `~/.local/share/castd`, the settings schema, the GNOME extension and a systemd user service, and asks for sudo **once** to install a D-Bus policy that lets your user (only) use wpa_supplicant's Wi-Fi Direct API. Re-run it any time to update.
+
+**Log out and back in once** after the first install so GNOME Shell loads the extension (Wayland can't reload the Shell). Until then castd accepts phones without asking.
+
+## Usage
+
+1. On the phone: pull down Control Center → **Cast** (other brands: Screen mirroring / Smart View) and pick your PC, shown under its name (e.g. "fedora").
+2. On the PC: click **Accept** in the notification.
+3. The mirroring window opens. **F11**, **f** or double-click toggles fullscreen, **Esc** leaves it, **Ctrl+Q** or closing the window ends the cast.
+
+Turn receiving on/off from Quick Settings → **Mirroring**; its arrow menu has Disconnect and **Wireless Display Settings**.
+
+Logs: `journalctl --user -u castd -f`. During a cast the player prints stats every 10 s (network loss, frames shown/dropped, audio buffers played/late).
+
+---
+
+## How it works
+
+```
+phone ──Wi-Fi Direct──▶ wpa_supplicant ◀── castd/p2p.py (advertises as a Miracast display,
+                         (via NetworkManager)               accepts push-button pairing)
+phone :7236 ◀──RTSP──── castd/rtsp.py      (WFD negotiation M1–M7, keep-alives, IDR requests)
+phone ──RTP/MPEG-TS──▶ castd/player_app.py (GTK4 window: H.264 + AAC via GStreamer)
+                         castd/daemon.py    (state machine, session D-Bus API local.castd)
+                         castd@local/       (GNOME Shell extension: toggle, prompt, settings)
+```
+
+Notes from building it, in case you hit the same walls:
+- NetworkManager tears down any Wi-Fi Direct group it didn't start, so castd lets NM own the link (an in-memory `wifi-p2p` connection) and only talks to wpa_supplicant for advertising and pairing.
+- Phones usually make themselves group owner and hand out the IP over EAPOL; castd reads it from wpa_supplicant instead of running DHCP.
+- tsdemux can expose a partial program (audio only) first when joining a stream; the player always relinks to the newest pads or audio silently goes nowhere.
+
+---
+
+## Development
+
+```bash
+python3 -m pytest tests            # unit tests (RTSP handshake against a fake phone, WFD tables)
+tools/e2e_headless.sh              # full end-to-end test without a phone (see below)
+```
+
+**Dummy phone.** `tools/dummy_phone.py` is a software Miracast source: it plays the phone's side after pairing (same message order as the Xiaomi), streams a test pattern with a clock and ticking audio, and can end the session by stopping (TEARDOWN), hanging up, or waiting for castd. Wi-Fi Direct can't be faked with one radio, so `castd-daemon.py --dev` replaces it: the dummy phone asks to connect over D-Bus (`DevRequest`) instead of a radio.
+
+**End-to-end test.** `tools/e2e_headless.sh` starts a hidden GNOME Shell with the extension, the daemon in `--dev` mode and the dummy phone, clicks Accept (or Decline) in the real prompt, screenshots the mirroring window, and checks that video and audio played. It runs on a private session bus with its own settings, so it never touches your desktop. Options via environment: `ANSWER=decline`, `MODE=720p30|1080p30|1080p60`, `DURATION=40`, `END=teardown|hangup`, `OUT=<dir>`.
+
+Layout: `castd/` daemon and player, `castd@local/` GNOME extension, `data/` schema, D-Bus policy and service unit, `tools/` dummy phone and e2e test, `spike/` the original proof of concept.
+
+## Limitations
+
+- Receives only (the PC can't cast to a TV), H.264 + AAC, no touch-back (UIBC) and no HDCP-protected content
+- One phone at a time
+- Tested with Xiaomi HyperOS; other phones should work if they speak standard Miracast, reports welcome

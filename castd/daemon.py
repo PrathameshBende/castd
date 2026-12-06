@@ -13,8 +13,9 @@ import time
 
 from gi.repository import Gio, GLib
 
-from . import __version__
+from . import __version__, wfd
 from .config import Config
+from .devp2p import DevP2P
 from .p2p import P2PController, P2PError
 from .player import Player
 from .rtsp import WfdSession
@@ -25,7 +26,7 @@ INTERFACE = "local.castd.Daemon"
 REQUEST_TIMEOUT = 30   # seconds to wait for the user to accept a phone
 RETRY_SECONDS = 15     # retry interval when Wi-Fi Direct isn't available
 
-INTROSPECTION = f"""
+INTROSPECTION_TEMPLATE = f"""
 <node>
   <interface name="{INTERFACE}">
     <property name="State" type="s" access="read"/>
@@ -42,9 +43,17 @@ INTROSPECTION = f"""
     <method name="RegisterPrompter"/>
     <method name="UnregisterPrompter"/>
     <signal name="ConnectionRequest"><arg type="s" name="peer_name"/></signal>
+    {{dev}}
   </interface>
 </node>
 """
+
+# Only in --dev mode: how a dummy phone asks to connect (tools/dummy_phone.py).
+DEV_METHODS = """<method name="DevRequest">
+      <arg type="s" name="name" direction="in"/><arg type="s" name="host" direction="in"/>
+      <arg type="q" name="port" direction="in"/><arg type="b" direction="out"/>
+    </method>"""
+INTROSPECTION = INTROSPECTION_TEMPLATE.replace("{dev}", "")
 
 
 def log(msg):
@@ -59,7 +68,8 @@ def on_main(fn):
 
 
 class Daemon:
-    def __init__(self, accept_override=None):
+    def __init__(self, accept_override=None, dev=False, rtp_port=wfd.RTP_PORT):
+        self.dev, self.rtp_port = dev, rtp_port
         self.loop = GLib.MainLoop()
         self.config = Config(on_changed=self.on_setting_changed)
         self.accept_override = accept_override
@@ -105,7 +115,8 @@ class Daemon:
 
     def on_bus_acquired(self, conn, _name):
         self.conn = conn
-        node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION)
+        xml = INTROSPECTION_TEMPLATE.replace("{dev}", DEV_METHODS if self.dev else "")
+        node = Gio.DBusNodeInfo.new_for_xml(xml)
         self.reg_id = conn.register_object(OBJECT_PATH, node.interfaces[0],
                                            self.on_method, self.on_get_property, None)
 
@@ -129,6 +140,10 @@ class Daemon:
                 log(f"prompter registered ({sender})")
         elif method == "UnregisterPrompter":
             self.on_prompter_gone(conn, sender)
+        elif method == "DevRequest" and self.dev and self.p2p:
+            ok = self.state == "idle" and self.p2p.request(*params.unpack())
+            invocation.return_value(GLib.Variant("(b)", (bool(ok),)))
+            return
         invocation.return_value(None)
 
     def on_prompter_gone(self, _conn, name):
@@ -163,7 +178,8 @@ class Daemon:
 
     # ---- Wi-Fi Direct ------------------------------------------------------------------
     def start_p2p(self):
-        self.p2p = P2PController(self.config.get("device-name"), self.on_request,
+        cls = DevP2P if self.dev else P2PController
+        self.p2p = cls(self.config.get("device-name"), self.on_request,
                                  self.on_connected, self.on_disconnected,
                                  log=lambda m: log(m))
         try:
@@ -225,11 +241,12 @@ class Daemon:
         self.peer_name = ""
         self.set_state("idle")
 
-    def on_connected(self, ifname, source_ip, name):
+    def on_connected(self, ifname, source_ip, name, port=wfd.RTSP_PORT):
         self.peer_name = name
         self.set_state("negotiating")
         self.session = WfdSession(source_ip, self.on_session_ready, on_main(self.on_playing),
-                                  on_main(self.on_session_ended), log=lambda m: log(m))
+                                  on_main(self.on_session_ended), port=port,
+                                  rtp_port=self.rtp_port, log=lambda m: log(m))
         self.session.start()
 
     def on_disconnected(self, reason):
@@ -254,7 +271,7 @@ class Daemon:
             self.player = Player(self.peer_name or "Phone", self.on_player_exit,
                                  fullscreen=bool(self.config.get("start-fullscreen")),
                                  latency_ms=int(self.config.get("latency-ms")),
-                                 log=lambda m: log(m))
+                                 port=self.rtp_port, log=lambda m: log(m))
             self.player.start()
             started.set()
             return False
@@ -323,8 +340,12 @@ def main():
     ap = argparse.ArgumentParser(prog="castd-daemon", description="Miracast receiver daemon")
     ap.add_argument("--accept", choices=["ask", "always"],
                     help="override the accept-mode setting for this run")
+    ap.add_argument("--dev", action="store_true",
+                    help="no Wi-Fi Direct: wait for tools/dummy_phone.py (for testing)")
+    ap.add_argument("--rtp-port", type=int, default=wfd.RTP_PORT,
+                    help=f"UDP port for the video stream (default {wfd.RTP_PORT})")
     args = ap.parse_args()
-    Daemon(accept_override=args.accept).run()
+    Daemon(accept_override=args.accept, dev=args.dev, rtp_port=args.rtp_port).run()
 
 
 if __name__ == "__main__":

@@ -50,10 +50,11 @@ class WfdSession:
     """
 
     def __init__(self, source_ip, on_ready, on_playing, on_ended,
-                 port=wfd.RTSP_PORT, caps=None, log=print):
-        self.source_ip, self.port = source_ip, port
+                 port=wfd.RTSP_PORT, caps=None, rtp_port=wfd.RTP_PORT, log=print):
+        self.source_ip, self.port, self.rtp_port = source_ip, port, rtp_port
         self.on_ready, self.on_playing, self.on_ended = on_ready, on_playing, on_ended
-        self.caps = caps or wfd.SINK_CAPS
+        self.caps = dict(caps or wfd.SINK_CAPS)
+        self.caps["wfd_client_rtp_ports"] = f"RTP/AVP/UDP;unicast {rtp_port} 0 mode=play"
         self.log = log
         self.sock = None
         self.buf = b""
@@ -192,7 +193,7 @@ class WfdSession:
             raise SessionEnded("phone sent SETUP trigger without a presentation URL")
         self.on_ready(dict(self.chosen))
         resp = self._request("SETUP", self.url, [
-            ("Transport", f"RTP/AVP/UDP;unicast;client_port={wfd.RTP_PORT}")])
+            ("Transport", f"RTP/AVP/UDP;unicast;client_port={self.rtp_port}")])
         self.session = (resp.h("session") or "").split(";")[0] or None
         self._request("PLAY", self.url)
         self.on_playing()

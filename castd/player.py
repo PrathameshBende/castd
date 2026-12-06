@@ -11,8 +11,9 @@ class Player:
     """on_exit(code): 0 = window closed by the user, 2 = playback error,
     negative = killed by us."""
 
-    def __init__(self, title, on_exit, fullscreen=False, latency_ms=80, log=print):
+    def __init__(self, title, on_exit, fullscreen=False, latency_ms=80, port=None, log=print):
         self.title, self.on_exit, self.log = title, on_exit, log
+        self.port = port
         self.fullscreen, self.latency_ms = fullscreen, latency_ms
         self.proc = None
         self.stopping = False
@@ -22,6 +23,8 @@ class Player:
                 "--latency", str(self.latency_ms)]
         if self.fullscreen:
             argv.append("--fullscreen")
+        if self.port:
+            argv += ["--port", str(self.port)]
         launcher = Gio.SubprocessLauncher.new(
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
         launcher.set_cwd(PROJECT_ROOT)
