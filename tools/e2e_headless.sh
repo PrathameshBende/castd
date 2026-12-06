@@ -12,6 +12,8 @@
 #   ANSWER=none tools/e2e_headless.sh           # phone gives up while the prompt is open
 #   RADIO=1 tools/e2e_headless.sh               # Wi-Fi off mid-cast, back on, cast again
 #   DELAY=1 [LATENCY_MS=80] tools/e2e_headless.sh  # measure screen-to-screen delay
+#   WIFI=fake tools/e2e_headless.sh             # real daemon vs. dummy Wi-Fi stack
+#   TABLET=1 MODE=1080p30 tools/e2e_headless.sh  # tablet profile (Xiaomi Pad 6, 16:10)
 #   MODE=720p30 DURATION=40 END=hangup tools/e2e_headless.sh
 #
 # Results (logs, screenshot) go to $OUT (default: a new temp dir).
@@ -99,6 +101,10 @@ state_is() { [[ "$(prop State)" == "$1" ]]; }
 wait_for 30 shell_ready \
   || fail "test shell did not start (see shell.log)"
 
+if [[ "${WIFI:-}" == fake ]]; then
+  source "$REPO/tools/e2e_wifi_scenarios.sh"   # real daemon + dummy Wi-Fi stack
+fi
+
 CASTD_MUTE=1 WAYLAND_DISPLAY="$DISPLAY_NAME" GDK_BACKEND=wayland PYTHONUNBUFFERED=1 \
   python3 "$REPO/castd-daemon.py" --dev --rtp-port "$RTP_PORT" > "$OUT/daemon.log" 2>&1 & pids+=($!)
 wait_for 15 grep -q "prompter registered" "$OUT/daemon.log" \
@@ -106,6 +112,7 @@ wait_for 15 grep -q "prompter registered" "$OUT/daemon.log" \
 
 giveup=(); [[ "$ANSWER" == none ]] && giveup=(--give-up-after 4)
 [[ "${DELAY:-}" == 1 ]] && giveup+=(--clock-code)
+[[ "${TABLET:-}" == 1 ]] && giveup+=(--tablet)
 python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" "${giveup[@]}" \
   --duration "$DURATION" --end "$END" --keepalive 8 > "$OUT/phone.log" 2>&1 &
 phone=$!; pids+=($phone)

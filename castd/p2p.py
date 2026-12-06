@@ -177,8 +177,7 @@ class P2PController:
             modes = self._get(p, IFACE, "Capabilities").get("Modes", [])
             candidates.append((("p2p" not in modes), p, name))
         if not candidates:
-            raise P2PError("No Wi-Fi interface in wpa_supplicant. Is Wi-Fi on? "
-                           "(nmcli radio wifi on)")
+            raise P2PError("Wi-Fi is off. castd starts as soon as it's turned on.")
         candidates.sort()
         if candidates[0][0]:
             raise P2PError(f"{candidates[0][2]} doesn't support Wi-Fi Direct (P2P).")

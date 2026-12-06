@@ -24,11 +24,25 @@ gi.require_version("Gst", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 
-MODES = {  # name -> (width, height, fps, wfd_video_formats chosen by the "phone")
-    "1080p60": (1920, 1080, 60, "00 00 01 10 00000100 00000000 00000000 00 0000 0000 00 none none"),
-    "1080p30": (1920, 1080, 30, "00 00 01 10 00000080 00000000 00000000 00 0000 0000 00 none none"),
-    "720p30": (1280, 720, 30, "00 00 01 10 00000020 00000000 00000000 00 0000 0000 00 none none"),
-}
+# Every progressive CEA mode castd advertises (castd/wfd.py; interlaced ones are
+# skipped: phones don't send them). name -> (width, height, fps, wfd_video_formats)
+CEA_INTERLACED = {2, 4, 9, 14}
+
+
+def _modes():
+    sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.dirname(
+        __import__("os").path.abspath(__file__))))
+    from castd.wfd import CEA_MODES
+    modes = {}
+    for bit, (w, h, fps) in enumerate(CEA_MODES):
+        if bit not in CEA_INTERLACED:
+            name = f"{h}p{fps}" if w in (1280, 1920) else f"{w}x{h}p{fps}"
+            modes[name] = (w, h, fps, f"00 00 01 10 {1 << bit:08x} 00000000 "
+                                              "00000000 00 0000 0000 00 none none")
+    return modes
+
+
+MODES = _modes()
 URL = "rtsp://255.255.255.255/wfd1.0/streamid=0"
 SESSION = "6B8B4567"
 
@@ -62,7 +76,7 @@ def draw_clock_code(_overlay, cr, _timestamp, _duration):
 class Sender:
     """GStreamer pipeline: test video + audio -> H.264/AAC -> MPEG-TS -> RTP/UDP."""
 
-    def __init__(self, host, port, width, height, fps, clock_code=False):
+    def __init__(self, host, port, width, height, fps, clock_code=False, aspect=None):
         venc = first_element(["nvh264enc", "x264enc", "openh264enc"])
         aenc = first_element(["fdkaacenc", "avenc_aac", "voaacenc"])
         if not venc or not aenc:
@@ -74,7 +88,7 @@ class Sender:
         }[venc]
         desc = (
             f"videotestsrc is-live=true pattern=ball "
-            f"! video/x-raw,width={width},height={height},framerate={fps}/1 "
+            + self._picture(width, height, fps, aspect) +
             "! timeoverlay font-desc=\"Sans 48\" halignment=center valignment=center "
             + ("! videoconvert ! cairooverlay name=code " if clock_code else "")
             + f"! videoconvert ! {venc} name=venc {venc_opts} "
@@ -90,6 +104,20 @@ class Sender:
         if clock_code:
             self.pipeline.get_by_name("code").connect("draw", draw_clock_code)
         self.encoder = venc
+
+    @staticmethod
+    def _picture(width, height, fps, aspect):
+        """Caps for the test picture; a tablet's 16:10 screen is pillarboxed into
+        the 16:9 stream, as a real tablet does."""
+        if not aspect:
+            return f"! video/x-raw,width={width},height={height},framerate={fps}/1 "
+        aw, ah = (int(x) for x in aspect.split(":"))
+        inner = int(height * aw / ah) // 2 * 2
+        side = max(0, (width - inner) // 2)
+        # CPU-bound: the dummy keeps up at 30 fps; at 1080p60 it falls behind
+        # real time (late frames get dropped by castd, correctly).
+        return (f"! video/x-raw,width={inner},height={height},framerate={fps}/1 "
+                f"! videobox left=-{side} right=-{width - inner - side} fill=black ")
 
     def start(self):
         self.pipeline.set_state(Gst.State.PLAYING)
@@ -249,7 +277,8 @@ def run(args):
             raise RuntimeError(f"expected PLAY with our session, got {first} {h}")
         r.reply(h, f"Session: {SESSION}\r\n")
 
-        sender = Sender(peer[0], rtp_port, width, height, fps, clock_code=args.clock_code)
+        sender = Sender(peer[0], rtp_port, width, height, fps, clock_code=args.clock_code,
+                        aspect=args.aspect)
         sender.start()
         log(f"streaming {args.mode} ({sender.encoder}) to {peer[0]}:{rtp_port}")
 
@@ -315,6 +344,9 @@ def main():
     ap.add_argument("--keepalive", type=float, default=50, help="keep-alive interval, s")
     ap.add_argument("--accept-timeout", type=float, default=45,
                     help="how long to wait for castd to connect, s")
+    ap.add_argument("--tablet", action="store_true",
+                    help="act like the Xiaomi Pad 6: its name and a 16:10 screen")
+    ap.add_argument("--aspect", help="screen aspect pillarboxed into the stream, e.g. 16:10")
     ap.add_argument("--clock-code", action="store_true",
                     help="draw the wall clock as squares (for tools/measure_delay.py)")
     ap.add_argument("--give-up-after", type=float, default=0,
@@ -324,6 +356,12 @@ def main():
     args = ap.parse_args()
     if args.end == "castd":
         args.duration = 0
+    if args.tablet:
+        args.aspect = args.aspect or "16:10"
+        if args.mode == "1080p60":
+            args.mode = "1080p30"  # see Sender._picture
+        if args.name == "Dummy Phone":
+            args.name = "Xiaomi Pad 6"
     Gst.init(None)
     return run(args)
 

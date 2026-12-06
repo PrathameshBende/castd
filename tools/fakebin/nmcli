@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# NetworkManager stand-in for tools/fake_wifi.py (on PATH ahead of the real nmcli
+# in the dummy Wi-Fi test). Refuses to run unless the private bus is set.
+[[ "${CASTD_FAKE_WIFI:-}" == 1 && -n "${DBUS_SYSTEM_BUS_ADDRESS:-}" ]] || { echo "fake nmcli: not in a fake Wi-Fi test" >&2; exit 1; }
+ctl() { gdbus call --system --dest local.castd.FakeWifi --object-path /local/castd/FakeWifi \
+          --method "local.castd.FakeWifi.$1"; }
+echo "nmcli $*" >> "${CASTD_FAKE_NMCLI_LOG:-/dev/null}"
+args=" $* "
+case "$args" in
+  *" GENERAL.STATE "*)
+    if ctl Get | grep -q '"radio": true'; then echo "30 (disconnected)"; else echo "20 (unavailable)"; fi ;;
+  *" connection up "*)
+    ctl NmUp | grep -q true || { echo "Error: Connection activation failed: no radio" >&2; exit 4; }
+    sleep 0.5; echo "Connection successfully activated" ;;
+  *" connection down "*) ctl NmDown >/dev/null ;;
+  *" IP4.GATEWAY "*) echo "127.0.0.1" ;;
+  *) : ;;   # connection add / delete / modify: accepted
+esac

@@ -264,7 +264,7 @@ class PlayerApp(Gtk.Application):
         parts.append(f"frames {st.get_uint64('rendered')[1]} shown, "
                      f"{st.get_uint64('dropped')[1]} dropped")
         a = getattr(self, "audio", None)
-        if a and not a["n"]:
+        if a and not a["n"] and a["in"]:
             parts.append(f"audio: {a['in']} from demuxer, none played")
             a["in"] = 0
         if a and a["n"]:
@@ -305,11 +305,7 @@ class PlayerApp(Gtk.Application):
 
     def on_close(self, *_):
         if self.pipeline:
-            stats = self.video_sink.get_property("stats")
-            ok, rendered = stats.get_uint64("rendered")
-            ok2, dropped = stats.get_uint64("dropped")
-            if ok and ok2:
-                print(f"castd-player: {rendered} frames shown, {dropped} dropped", flush=True)
+            self.report_stats()  # the last window, also for sessions shorter than 10 s
             self.pipeline.set_state(Gst.State.NULL)
             self.pipeline = None
         self.quit()
