@@ -1,5 +1,6 @@
 # Sourced by tools/e2e_headless.sh when CONTROL=adb: the phone doesn't take
-# Miracast input, so castd controls it over USB debugging. tools/fakeadb/adb plays
+# Miracast input, so castd controls it over USB debugging. With UIBC_TOO=1 the
+# phone takes both: Miracast input must win, adb only does Home. tools/fakeadb/adb plays
 # a 1220x2712 phone and logs every `input` command; a synthetic mouse and keyboard
 # use the fullscreen window (1280x720 video 40 px below the top of 1280x800).
 
@@ -12,12 +13,13 @@ else
 fi
 adb_on() { grep -q "phone control: via USB debugging (FAKE0001, screen 1220x2712, live touch)" "$OUT/daemon.log"; }
 wait_for 8 adb_on || fail "no fallback to USB debugging (daemon.log)"
-active() { grep -q "phone control active (USB debugging)" "$OUT/daemon.log"; }
+via="USB debugging"; [[ "${UIBC_TOO:-}" == 1 ]] && via="Miracast input"
+active() { grep -q "phone control active ($via)" "$OUT/daemon.log"; }
 wait_for 3 active || fail "the window did not switch control on"
 low() { grep -q "low delay on: picture shown [1-9][0-9]* ms ahead of the sound" "$OUT/daemon.log"; }
 wait_for 5 low || fail "no low-delay picture while controlling"
 grep -q "call: connect 127.0.0.1:5555" "$OUT/adb.log" || fail "did not try adb over the phone's address"
-echo "phone control: no Miracast input, using USB debugging (fake phone)"
+[[ "${UIBC_TOO:-}" == 1 ]] || echo "phone control: no Miracast input, using USB debugging (fake phone)"
 
 win="global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Dummy Phone')"
 shell_eval "E2EMain.overview.hide()" >/dev/null
@@ -44,6 +46,13 @@ inp "button(true)"; inp "button(false)"                                  # tap c
 sleep 1
 
 grep "^shell: " "$OUT/adb.log" | sed 's/^/    /'
+if [[ "${UIBC_TOO:-}" == 1 ]]; then
+  grep -qE "input: touch" "$OUT/phone.log" || fail "no touches over Miracast input"
+  [[ "$(grep "^shell: " "$OUT/adb.log" | sed 's/^shell: //')" == "input keyevent 3" ]] \
+    || fail "adb should only have sent Home (got the lines above)"
+  echo "phone control: Miracast input used although USB debugging works too; Home via adb"
+  return 0 2>/dev/null || exit 0
+fi
 want=("input motionevent DOWN 610 1356" "input motionevent UP 610 1356"
       "input motionevent DOWN 610 1883" "input motionevent MOVE 610 1" "input motionevent UP 610 1"
       "input keyevent 4" "input keyevent 3" "input swipe 610 1356 610 "
@@ -57,7 +66,4 @@ done <<< "$got"
 [[ $i -eq ${#want[@]} ]] || fail "expected '${want[$i]}' (got the lines above)"
 [[ $(grep -c "^shell: input motionevent DOWN" "$OUT/adb.log") -eq 3 ]] || fail "extra touches (black-bar click?)"
 echo "phone control: live taps, drag, Back, Home, scroll, typing and rotation mapped to the phone's screen"
-if [[ "${UIBC_TOO:-}" == 1 ]]; then
-  ! grep -qE "input: (touch|key|vertical|horizontal)" "$OUT/phone.log" || fail "input also went over Miracast input"
-  echo "phone control: USB debugging used although the phone took Miracast input too"
-fi
+

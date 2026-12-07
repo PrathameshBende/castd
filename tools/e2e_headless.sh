@@ -17,7 +17,7 @@
 #   MODE=720p30 DURATION=40 END=hangup tools/e2e_headless.sh
 #   CONTROL=1 tools/e2e_headless.sh             # phone control over Miracast input (UIBC)
 #   CONTROL=adb tools/e2e_headless.sh           # phone control over USB debugging (fake adb)
-#   CONTROL=adb UIBC_TOO=1 tools/e2e_headless.sh  # adb wins over Miracast input
+#   CONTROL=adb UIBC_TOO=1 tools/e2e_headless.sh  # Miracast input wins over adb
 #   TRUST=1 tools/e2e_headless.sh               # trusted phones: Always Allow, lock screen
 #   PREFS=1 tools/e2e_headless.sh               # open the settings window, screenshot it
 #   RECORD=1 tools/e2e_headless.sh              # Ctrl+S screenshot, Ctrl+R recordings

@@ -336,10 +336,11 @@ class PlayerApp(Gtk.Application):
 
     # ---- phone control -----------------------------------------------------------------
     def ctl(self):
-        """The control backend ready to send input, else None. USB debugging wins
-        when it is set up: some phones (Xiaomi HyperOS) accept Miracast input but
-        ignore what arrives on it, while adb input always lands."""
-        for backend in (self.adb, self.control):
+        """The control backend ready to send input, else None. Miracast input wins:
+        it is wireless and goes straight into the phone's input system (on a
+        Xiaomi Pad 6 it works once "USB debugging (Security settings)" is on);
+        USB debugging is the fallback for phones that don't offer it."""
+        for backend in (self.control, self.adb):
             if backend and backend.active:
                 return backend
         return None
@@ -349,6 +350,8 @@ class PlayerApp(Gtk.Application):
         if self.args.control and not self.adb:
             self.adb = control.Adb(title=self.args.title, phone_ip=self.args.phone_ip, log=plog)
         old = self.control
+        if os.environ.get("CASTD_NO_UIBC"):  # debugging: leave Miracast input to a test tool
+            uibc_target = None
         if uibc_target:
             if isinstance(old, control.Uibc) and old.target == uibc_target:
                 return
@@ -367,7 +370,7 @@ class PlayerApp(Gtk.Application):
             self.control_shown = ctl
             self.update_low_delay()
             if ctl:
-                extra = "" if isinstance(ctl, control.Uibc) else ", middle-click: Home"
+                extra = ", middle-click: Home" if self.home_backend() else ""
                 plog(f"phone control active ({ctl.label})")
                 self.show_status(f"Controlling the phone ({ctl.label}) · "
                                  f"right-click: Back{extra} · F11: fullscreen")
@@ -488,8 +491,15 @@ class PlayerApp(Gtk.Application):
         button = gesture.get_current_button()
         if ctl and button == Gdk.BUTTON_SECONDARY:
             ctl.back()
-        elif ctl and button == Gdk.BUTTON_MIDDLE:
-            ctl.home()
+        elif ctl and button == Gdk.BUTTON_MIDDLE and self.home_backend():
+            self.home_backend().home()
+
+    def home_backend(self):
+        """Miracast input has no Home key; USB debugging does, if it is set up too."""
+        for backend in (self.ctl(), self.adb):
+            if backend and backend.active and not isinstance(backend, control.Uibc):
+                return backend
+        return None
 
     def on_scroll(self, ctl_, dx, dy):
         ctl = self.ctl()

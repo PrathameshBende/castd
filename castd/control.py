@@ -7,9 +7,9 @@ the video frame the phone sends, and keys as a character or a GDK key name:
         the phone, but only if the phone's maker implemented it.
   Adb   USB debugging: works on any Android phone with Developer options ->
         USB debugging on (Xiaomi also needs "USB debugging (Security settings)"),
-        over a cable, or over Wi-Fi after `adb tcpip 5555`. Gestures are replayed
-        with the phone's `input` command, so a drag arrives as one swipe when the
-        button is released.
+        over a cable, or over Wi-Fi after `adb tcpip 5555`. Touches go out live
+        with `input motionevent` (Android 11+), else as one tap or swipe when the
+        button is released. The player prefers Uibc when both work.
 
 Interface: active, label, press/move/release(x, y), scroll(x, y, dx, dy),
 key(down, char=None, name=None), back(), home(), set_frame(w, h), close().

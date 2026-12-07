@@ -16,7 +16,7 @@ declare -A SCENARIOS=(
   [lpcm-audio]="AUDIO=lpcm MODE=720p30 DURATION=10"
   [control-uibc]="CONTROL=1"
   [control-adb]="CONTROL=adb"
-  [control-adb-over-uibc]="CONTROL=adb UIBC_TOO=1"
+  [control-uibc-over-adb]="CONTROL=adb UIBC_TOO=1"
   [trusted-phones]="TRUST=1"
   [settings-window]="PREFS=1"
   [screenshot-record]="RECORD=1"
@@ -24,7 +24,7 @@ declare -A SCENARIOS=(
   [delay-controlling]="DELAY=1 CONTROL=adb MODE=720p30 DURATION=30"
 )
 ORDER=(cast-1080p60 cast-640x480 decline phone-gives-up radio-off-on wifi-stack tablet
-       lpcm-audio control-uibc control-adb control-adb-over-uibc
+       lpcm-audio control-uibc control-adb control-uibc-over-adb
        trusted-phones settings-window screenshot-record delay
        delay-controlling)
 (($#)) && ORDER=("$@")
