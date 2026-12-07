@@ -2,7 +2,8 @@
 """Fake adb for castd's tests: one phone ("FAKE0001", Dummy Phone, 1220x2712 screen)
 with USB debugging on. Every call and every command typed into `adb shell` is
 appended to $CASTD_FAKE_ADB_LOG. The screen turns landscape while the file
-$CASTD_FAKE_ADB_LOG.landscape exists. Refuses to run outside the tests."""
+$CASTD_FAKE_ADB_LOG.landscape exists. With CASTD_FAKE_ADB_OLD=1 it plays an
+Android 10 phone (no `input motionevent`). Refuses to run outside the tests."""
 import os
 import sys
 
@@ -33,7 +34,10 @@ elif args[:1] == ["connect"]:
     print(f"failed to connect to '{args[1]}': Connection refused")
 elif args == ["shell"]:  # persistent shell: read commands
     for line in sys.stdin:
-        log("shell: " + line.rstrip("\n"))
+        cmd, _, ack = line.rstrip("\n").partition("; echo ")
+        log("shell: " + cmd)
+        if ack:
+            print(ack, flush=True)
 elif args[:1] == ["shell"]:
     cmd = " ".join(args[1:])
     if cmd == "dumpsys window displays":
@@ -46,6 +50,10 @@ elif args[:1] == ["shell"]:
         print("Dummy Phone\n2311DRK48G")
     elif cmd == "input keyevent 0":
         pass
+    elif cmd == "input 2>&1":
+        print("Usage: input [<source>] <command> [<arg>...]\n  tap <x> <y>\n  swipe <x1> <y1> <x2> <y2>")
+        if not os.environ.get("CASTD_FAKE_ADB_OLD"):
+            print("  motionevent <DOWN|UP|MOVE|CANCEL> <x> <y>")
     else:
         log("shell-cmd: " + cmd)
 else:

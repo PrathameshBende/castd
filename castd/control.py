@@ -163,6 +163,8 @@ class Adb:
     LONG_PRESS = 0.45      # s held still = long press
     REFRESH = 2.0          # s between screen size/rotation checks
     RETRY = 5.0            # s between looks for a phone while none is found
+    ACK = "__castd_done__"  # echoed after each command: the phone finished it
+    ACK_TIMEOUT = 2.0
 
     def __init__(self, title="", phone_ip=None, log=print, adb="adb"):
         self.title, self.phone_ip, self.log, self.adb = title, phone_ip, log, adb
@@ -178,7 +180,10 @@ class Adb:
         self._scroll = [0, 0, None]  # dx, dy, display point
         self._scroll_timer = None
         self._lock = threading.Lock()       # scroll accumulator
-        self._out_lock = threading.Lock()   # shell writes (main thread and timers)
+        self.live = False      # phone has `input motionevent`: touches go out live
+        self._queue = []       # commands waiting for the phone (a trailing MOVE is replaced)
+        self._queue_cv = threading.Condition()
+        self._acked = threading.Event()
         self._said = set()
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -217,6 +222,8 @@ class Adb:
                 devices = self._devices()
         if not devices:
             return None
+        # The cable before Wi-Fi: over Wi-Fi Direct input shares the link with the video
+        devices.sort(key=lambda d: ":" in d)
         if len(devices) == 1:
             return devices[0]
         for d in devices:  # several: the one whose name matches the casting phone
@@ -257,6 +264,10 @@ class Adb:
             self.log(f"phone control: could not read the screen size of {serial}")
             return False
         check = self._adb("shell", "input keyevent 0")  # KEYCODE_UNKNOWN: does nothing
+        # Android 11+ takes single touch steps; press/drag/release then go out as they
+        # happen instead of as one tap or swipe after the mouse button is let go.
+        # (Writing to the touchscreen device itself is refused by SELinux on Xiaomi.)
+        self.live = "motionevent" in self._adb("shell", "input 2>&1")
         if "SecurityException" in check or "INJECT_EVENTS" in check:
             self._say_once("perm", "phone control: the phone refuses input from USB debugging; "
                            "on Xiaomi turn on Developer options -> \"USB debugging "
@@ -270,13 +281,18 @@ class Adb:
             self.log(f"phone control: adb shell failed: {e}")
             return False
         threading.Thread(target=self._read_shell, args=(self.shell,), daemon=True).start()
+        threading.Thread(target=self._send_loop, args=(self.shell,), daemon=True).start()
         w, h = self.display
-        self.log(f"phone control: via USB debugging ({serial}, screen {w}x{h})")
+        how = "live touch" if self.live else "taps and swipes"
+        self.log(f"phone control: via USB debugging ({serial}, screen {w}x{h}, {how})")
         return True
 
     def _read_shell(self, proc):
         for line in proc.stdout:
             line = line.strip()
+            if line == self.ACK:
+                self._acked.set()
+                continue
             if line and re.search(r"Exception|Error|denied|not found", line):
                 self.log(f"phone control: phone says: {line}")
         if not self.closed:
@@ -294,16 +310,37 @@ class Adb:
 
     # ---- input (GTK main thread) -------------------------------------------------------
     def _cmd(self, line):
-        shell = self.shell
-        if not shell:
+        """Queue a command for the phone. Each `input` takes the phone ~50 ms, so
+        while one runs, newer drag positions replace the waiting one rather than
+        piling up behind it (that backlog is what makes control feel late)."""
+        if not self.shell:
             return
-        try:
-            with self._out_lock:
-                shell.stdin.write(line + "\n")
+        with self._queue_cv:
+            q = self._queue
+            if line.startswith("input motionevent MOVE") and q \
+                    and q[-1].startswith("input motionevent MOVE"):
+                q[-1] = line
+            else:
+                q.append(line)
+            self._queue_cv.notify()
+
+    def _send_loop(self, shell):
+        while not self.closed and self.shell is shell:
+            with self._queue_cv:
+                while not self._queue and not self.closed and self.shell is shell:
+                    self._queue_cv.wait(0.5)
+                if not self._queue:
+                    continue
+                line = self._queue.pop(0)
+            self._acked.clear()
+            try:
+                shell.stdin.write(f"{line}; echo {self.ACK}\n")
                 shell.stdin.flush()
                 self.sent += 1
-        except (OSError, ValueError):
-            self.shell = None
+            except (OSError, ValueError):
+                self.shell = None
+                return
+            self._acked.wait(self.ACK_TIMEOUT)
 
     def set_frame(self, w, h):
         self.frame = (w, h)
@@ -318,6 +355,9 @@ class Adb:
         if not p:
             return False
         self._gesture = [time.monotonic(), p, p, False]
+        if self.live:
+            self._flush_text()
+            self._cmd(f"input motionevent DOWN {p[0]} {p[1]}")
         return True
 
     def move(self, x, y):
@@ -325,6 +365,8 @@ class Adb:
         if not g:
             return
         p = self._point_clamped(x, y)
+        if self.live and p != g[2]:
+            self._cmd(f"input motionevent MOVE {p[0]} {p[1]}")
         g[2] = p
         if abs(p[0] - g[1][0]) > self.TAP_SLOP or abs(p[1] - g[1][1]) > self.TAP_SLOP:
             g[3] = True
@@ -342,6 +384,11 @@ class Adb:
         end = self._point_clamped(x, y)
         moved = g[3] or abs(end[0] - g[1][0]) > self.TAP_SLOP or abs(end[1] - g[1][1]) > self.TAP_SLOP
         held = time.monotonic() - g[0]
+        if self.live:
+            if end != g[2]:
+                self._cmd(f"input motionevent MOVE {end[0]} {end[1]}")
+            self._cmd(f"input motionevent UP {end[0]} {end[1]}")
+            return
         self._flush_text()
         if not moved and held < self.LONG_PRESS:
             self._cmd(f"input tap {g[1][0]} {g[1][1]}")
@@ -416,8 +463,13 @@ class Adb:
         self._cmd(f"input keyevent {KEY_HOME}")
 
     def close(self):
-        self.closed = True
         self._flush_text()
+        deadline = time.monotonic() + 1.0  # let queued input reach the phone
+        while self._queue and self.shell and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.closed = True
+        with self._queue_cv:
+            self._queue_cv.notify_all()
         shell, self.shell = self.shell, None
         if shell:
             try:

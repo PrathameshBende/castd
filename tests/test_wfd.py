@@ -61,12 +61,14 @@ def test_adb_mapping_and_parsing():
     assert control.input_text_arg("it's 50% ok") == "'it'\"'\"'s%s50\\%%sok'"
 
 
-def test_adb_backend_against_fake_adb(tmp_path, monkeypatch):
+def _drive_fake_adb(tmp_path, monkeypatch, old):
     import os
     import time
     from castd import control
     log = tmp_path / "adb.log"
     monkeypatch.setenv("CASTD_FAKE_ADB_LOG", str(log))
+    if old:
+        monkeypatch.setenv("CASTD_FAKE_ADB_OLD", "1")
     adb = os.path.join(os.path.dirname(__file__), "..", "tools", "fakeadb", "adb")
     msgs = []
     c = control.Adb(title="Dummy Phone", phone_ip="192.168.49.1", log=msgs.append, adb=adb)
@@ -75,6 +77,7 @@ def test_adb_backend_against_fake_adb(tmp_path, monkeypatch):
             break
         time.sleep(0.1)
     assert c.active, msgs
+    assert c.live == (not old)
     c.set_frame(1280, 720)
     assert c.press(640, 360)
     c.release(640, 360)                       # tap at the screen centre
@@ -86,9 +89,25 @@ def test_adb_backend_against_fake_adb(tmp_path, monkeypatch):
     time.sleep(0.4)
     c.close()
     time.sleep(0.3)
-    shell = [l[7:] for l in log.read_text().splitlines() if l.startswith("shell: ")]
+    assert "call: connect 192.168.49.1:5555" in log.read_text()
+    return [l[7:] for l in log.read_text().splitlines() if l.startswith("shell: ")]
+
+
+def test_adb_live_touch_against_fake_adb(tmp_path, monkeypatch):
+    shell = _drive_fake_adb(tmp_path, monkeypatch, old=False)
+    assert shell[:2] == ["input motionevent DOWN 610 1356", "input motionevent UP 610 1356"]
+    # the drag's middle step may be merged away while the phone is busy; the ends stay
+    drag = shell[2:shell.index("input text h%si")]
+    assert drag[0] == "input motionevent DOWN 610 1883"
+    assert drag[-2:] == ["input motionevent MOVE 610 1130", "input motionevent UP 610 1130"]
+    rest = shell[shell.index("input text h%si"):]
+    assert rest == ["input text h%si", "input keyevent 66", "input keyevent 4",
+                    "input swipe 610 1356 610 705 150"]
+
+
+def test_adb_taps_and_swipes_on_old_android(tmp_path, monkeypatch):
+    shell = _drive_fake_adb(tmp_path, monkeypatch, old=True)
     assert shell[0] == "input tap 610 1356"
     assert shell[1].startswith("input swipe 610 1883 610 1130 ")
     assert shell[2:5] == ["input text h%si", "input keyevent 66", "input keyevent 4"]
     assert shell[5] == "input swipe 610 1356 610 705 150"
-    assert "call: connect 192.168.49.1:5555" in log.read_text()

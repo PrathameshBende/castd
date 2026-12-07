@@ -10,7 +10,7 @@ else
   grep -q "phone control (UIBC): the phone did not take it up" "$OUT/daemon.log" \
     || fail "expected the phone to ignore the Miracast input offer"
 fi
-adb_on() { grep -q "phone control: via USB debugging (FAKE0001, screen 1220x2712)" "$OUT/daemon.log"; }
+adb_on() { grep -q "phone control: via USB debugging (FAKE0001, screen 1220x2712, live touch)" "$OUT/daemon.log"; }
 wait_for 8 adb_on || fail "no fallback to USB debugging (daemon.log)"
 active() { grep -q "phone control active (USB debugging)" "$OUT/daemon.log"; }
 wait_for 3 active || fail "the window did not switch control on"
@@ -44,17 +44,19 @@ inp "button(true)"; inp "button(false)"                                  # tap c
 sleep 1
 
 grep "^shell: " "$OUT/adb.log" | sed 's/^/    /'
-want=("input tap 610 1356" "input swipe 610 1883 610 1130 "
-      "input keyevent 4" "input keyevent 3" "input swipe 610 1356 610 705 150"
-      "input text h" "input text i" "input keyevent 66" "input tap 1356 610")
+want=("input motionevent DOWN 610 1356" "input motionevent UP 610 1356"
+      "input motionevent DOWN 610 1883" "input motionevent MOVE 610 1" "input motionevent UP 610 1"
+      "input keyevent 4" "input keyevent 3" "input swipe 610 1356 610 "
+      "input text h" "input text i" "input keyevent 66"
+      "input motionevent DOWN 1356 610" "input motionevent UP 1356 610")
 got="$(grep "^shell: " "$OUT/adb.log" | sed 's/^shell: //')"
 i=0
 while IFS= read -r line; do
   [[ $i -lt ${#want[@]} && "$line" == "${want[$i]}"* ]] && i=$((i + 1))
 done <<< "$got"
 [[ $i -eq ${#want[@]} ]] || fail "expected '${want[$i]}' (got the lines above)"
-[[ $(grep -c "^shell: " "$OUT/adb.log") -eq ${#want[@]} ]] || fail "extra commands (black-bar click?)"
-echo "phone control: taps, swipe, Back, Home, scroll, typing and rotation mapped to the phone's screen"
+[[ $(grep -c "^shell: input motionevent DOWN" "$OUT/adb.log") -eq 3 ]] || fail "extra touches (black-bar click?)"
+echo "phone control: live taps, drag, Back, Home, scroll, typing and rotation mapped to the phone's screen"
 if [[ "${UIBC_TOO:-}" == 1 ]]; then
   ! grep -qE "input: (touch|key|vertical|horizontal)" "$OUT/phone.log" || fail "input also went over Miracast input"
   echo "phone control: USB debugging used although the phone took Miracast input too"

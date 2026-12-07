@@ -120,8 +120,18 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"
     pipeline = Gst.parse_launch(desc)
     if rtp_fd is not None:  # the daemon opened the port before PLAY (castd/player.py)
         pipeline.get_by_name("rtpsrc").set_property("socket", Gio.Socket.new_from_fd(rtp_fd))
-    if os.environ.get("CASTD_MUTE") and pipeline.get_by_name("asink"):
-        pipeline.get_by_name("asink").set_property("mute", True)  # tests: silent, same timing
+    asink_el = pipeline.get_by_name("asink")
+    if asink_el and asink_el.find_property("stream-properties"):
+        # Our own name in the sound settings. As plain "python3" the system's
+        # remembered volume/mute was shared with every Python program, so the tests'
+        # mute (below) silenced real casts too (2026-12-07).
+        test = bool(os.environ.get("CASTD_MUTE"))
+        name = "castd tests" if test else "castd"
+        asink_el.set_property("stream-properties", Gst.Structure.new_from_string(
+            f'props, application.name="{name}", application.id="{name}", '
+            'application.icon-name="video-display"'))
+    if os.environ.get("CASTD_MUTE") and asink_el:
+        asink_el.set_property("mute", True)  # tests: silent, same timing
     aq = pipeline.get_by_name("aqueue")
     branches = {"video/x-h264": pipeline.get_by_name("vqueue")}
     for kind in (LPCM_CAPS if audio == "lpcm" else ("audio/mpeg",)):
