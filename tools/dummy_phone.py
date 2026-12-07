@@ -346,7 +346,10 @@ class UibcListener:
             events, data = self.wfd.parse_uibc_packets(data + chunk)
             for ev in events:
                 self.events += 1
-                if "x" in ev:
+                if len(ev.get("pointers", ())) > 1:
+                    at = " ".join(f"{x},{y}" for _, x, y in ev["pointers"])
+                    log(f"input: {len(ev['pointers'])}-finger {ev['type']} at {at}")
+                elif "x" in ev:
                     log(f"input: {ev['type']} at {ev['x']},{ev['y']}")
                 elif "code" in ev:
                     c = ev["code"]

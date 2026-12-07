@@ -67,6 +67,8 @@ export default class {
         down ? Clutter.ScrollDirection.DOWN : Clutter.ScrollDirection.UP, Clutter.ScrollSource.WHEEL),
       key: keyval => { k().notify_keyval(t(), keyval, Clutter.KeyState.PRESSED);
                        k().notify_keyval(t(), keyval, Clutter.KeyState.RELEASED); },
+      hold: (keyval, down) => k().notify_keyval(t(), keyval,
+        down ? Clutter.KeyState.PRESSED : Clutter.KeyState.RELEASED),
       ctrl: keyval => { k().notify_keyval(t(), Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
                         k().notify_keyval(t(), keyval, Clutter.KeyState.PRESSED);
                         k().notify_keyval(t(), keyval, Clutter.KeyState.RELEASED);

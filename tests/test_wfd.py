@@ -111,3 +111,59 @@ def test_adb_taps_and_swipes_on_old_android(tmp_path, monkeypatch):
     assert shell[1].startswith("input swipe 610 1883 610 1130 ")
     assert shell[2:5] == ["input text h%si", "input keyevent 66", "input keyevent 4"]
     assert shell[5] == "input swipe 610 1356 610 705 150"
+
+
+def test_uibc_two_fingers_round_trip():
+    pkt = wfd.uibc_pointers(wfd.UIBC_MOVE, [(10, 20), (300, 400)])
+    events, rest = wfd.parse_uibc_packets(pkt)
+    assert rest == b""
+    assert events[0]["type"] == "touch move"
+    assert events[0]["pointers"] == [(0, 10, 20), (1, 300, 400)]
+
+
+def test_uibc_fingers_put_the_first_finger_down_alone(monkeypatch):
+    from castd import control
+    sent = []
+    u = control.Uibc.__new__(control.Uibc)
+    monkeypatch.setattr(u, "_send", sent.append, raising=False)
+    u.fingers("down", [(1, 2), (3, 4)])
+    u.fingers("move", [(1, 2), (5, 6)])
+    u.fingers("up", [(1, 2), (5, 6)])
+    got = [wfd.parse_uibc_packets(p)[0][0] for p in sent]
+    assert [(e["type"], len(e["pointers"])) for e in got] == [
+        ("touch down", 1), ("touch down", 2), ("touch move", 2), ("touch up", 2)]
+
+
+def test_two_fingers_spread_turn_and_stay_on_screen():
+    import math
+    from castd import control
+    box = (0, 0, 1080, 2400)
+    f = control.TwoFingers((5, 5), box)
+    (ax, ay), (bx, by) = f.points()
+    assert ay == by and abs(bx - ax - 2 * f.radius) <= 1
+    (ax, ay), (bx, by) = f.points(2.0)
+    assert ax >= 0 and abs((bx - ax) - 4 * f.radius) <= 1     # room to spread from the corner
+    (ax, ay), (bx, by) = f.points(1.0, math.pi / 2)
+    assert abs(ax - bx) <= 1 and by > ay                     # turned a quarter
+    for x, y in f.points(50):
+        assert 0 <= x < 1080 and 0 <= y < 2400
+    a, b = f.points(0.01)
+    assert abs(b[0] - a[0]) >= 2 * control.TwoFingers.MIN_RADIUS - 1
+
+
+def test_wheel_pinch_is_one_long_pinch():
+    from castd import control
+    f = control.TwoFingers((540, 1200), (0, 0, 1080, 2400))
+    sent, t = [], 0.0
+    w = control.WheelPinch(f, lambda phase, pts: sent.append((phase, pts)), t)
+    w.notch(-1, t)
+    while w.tick(t):
+        t += w.TICK
+        if len(sent) == 5:
+            w.notch(-1, t)       # a second notch while the first is still moving
+        assert t < 5
+    phases = [p for p, _ in sent]
+    assert phases[0] == "down" and phases[-1] == "up" and phases.count("down") == 1
+    assert set(phases[1:-1]) == {"move"}
+    (ax, _), (bx, _) = sent[-1][1]
+    assert abs((bx - ax) - 2 * f.radius * 1.25 ** 2) <= 3   # spread by two notches

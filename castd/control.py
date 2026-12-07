@@ -14,6 +14,7 @@ the video frame the phone sends, and keys as a character or a GDK key name:
 Interface: active, label, press/move/release(x, y), scroll(x, y, dx, dy),
 key(down, char=None, name=None), back(), home(), set_frame(w, h), close().
 """
+import math
 import re
 import shlex
 import socket
@@ -86,6 +87,16 @@ class Uibc:
     def release(self, x, y):
         self._send(wfd.uibc_pointer(wfd.UIBC_UP, x, y))
 
+    def fingers(self, phase, points):
+        """Several fingers at once (pinch, rotate): phase is down, move or up.
+        Android only accepts the second finger joining a first one that is
+        already down, so "down" goes out as one finger, then both; one "up"
+        lifts them all."""
+        if phase == "down":
+            self._send(wfd.uibc_pointers(wfd.UIBC_DOWN, points[:1]))
+        kind = {"down": wfd.UIBC_DOWN, "move": wfd.UIBC_MOVE, "up": wfd.UIBC_UP}[phase]
+        self._send(wfd.uibc_pointers(kind, points))
+
     def scroll(self, x, y, dx, dy):
         if dy:
             self._send(wfd.uibc_scroll(wfd.UIBC_VSCROLL, dy))
@@ -115,6 +126,67 @@ class Uibc:
             except OSError:
                 pass
             self.sock = None
+
+
+class TwoFingers:
+    """Two synthetic fingers for a laptop pinch or rotate: they start `radius`
+    apart from `center` (frame pixels) and spread by the pinch's scale and turn
+    by its angle, kept inside `box` (x, y, w, h: the phone's screen in the frame)."""
+    START = 0.12           # finger distance from the centre, share of the screen's short side
+    MIN_RADIUS = 12        # px: closer than this and Android sees one finger
+
+    def __init__(self, center, box):
+        bx, by, bw, bh = box
+        self.box = box
+        self.radius = max(self.MIN_RADIUS * 2, self.START * min(bw, bh))
+        # keep room to spread: start the fingers away from the screen's edges
+        mx, my = min(2 * self.radius, bw / 2), min(2 * self.radius, bh / 2)
+        self.center = (min(max(center[0], bx + mx), bx + bw - mx),
+                       min(max(center[1], by + my), by + bh - my))
+
+    def points(self, scale=1.0, angle=0.0):
+        bx, by, bw, bh = self.box
+        r = max(self.MIN_RADIUS, self.radius * scale)
+        dx, dy = r * math.cos(angle), r * math.sin(angle)
+        cx, cy = self.center
+
+        def keep(x, y):
+            return (round(min(max(x, bx), bx + bw - 1)), round(min(max(y, by), by + bh - 1)))
+        return [keep(cx - dx, cy - dy), keep(cx + dx, cy + dy)]
+
+
+class WheelPinch:
+    """Ctrl + wheel as one continuous pinch, like fingers on a touchpad: the
+    first notch puts two fingers down, every notch spreads (or closes) them by
+    STEP, gliding there, and they lift LIFT seconds after they stop. One long
+    pinch zooms properly; a whole pinch per notch mostly goes into Android's
+    touch slop, and fingers that rest before lifting give some zoom back. Call tick() every TICK seconds while it returns True."""
+    STEP = 1.25
+    TICK = 0.016
+    SPEED = 0.25           # share of the way to the target scale per tick
+    LIFT = 0.1
+
+    def __init__(self, fingers, send, now):
+        self.fingers, self.send = fingers, send
+        self.scale = self.target = 1.0
+        self.last = now
+        send("down", fingers.points())
+
+    def notch(self, dy, now):
+        """dy wheel notches, negative = up = zoom in."""
+        self.target = min(max(self.target * self.STEP ** -dy, 0.2), 6.0)
+        self.last = now
+
+    def tick(self, now):
+        if abs(self.target - self.scale) > 0.002:
+            self.scale += (self.target - self.scale) * self.SPEED
+            self.send("move", self.fingers.points(self.scale))
+            self.last = now
+            return True
+        if now - self.last < self.LIFT:
+            return True
+        self.send("up", self.fingers.points(self.scale))
+        return False
 
 
 def fit(frame_w, frame_h, disp_w, disp_h):

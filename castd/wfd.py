@@ -119,6 +119,14 @@ def uibc_pointer(type_id, x, y, pointer_id=0):
     return _uibc_generic(type_id, struct.pack(">BBHH", 1, pointer_id, int(x), int(y)))
 
 
+def uibc_pointers(type_id, points):
+    """Down, up or move for several fingers at once: points are (x, y) in
+    video-frame pixels, finger i gets pointer id i."""
+    describe = struct.pack(">B", len(points)) + b"".join(
+        struct.pack(">BHH", i, int(x), int(y)) for i, (x, y) in enumerate(points))
+    return _uibc_generic(type_id, describe)
+
+
 def uibc_key(type_id, code):
     """Key down/up. code: the character (US-ASCII / Unicode) or a control code
     such as 0x08 backspace, 0x0D enter, 0x1B escape."""

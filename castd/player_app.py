@@ -10,11 +10,13 @@ session. Exit code 0 = closed by the user,
 
 Phone control (castd/control.py): over Miracast input with --uibc IP:PORT (or
 "uibc IP:PORT" / "uibc off" lines on stdin from the daemon) and, with
---control, over USB debugging (adb), which wins once a device is ready. Clicks and drags become taps and swipes,
-right-click is Back, middle-click Home, the wheel scrolls, typing goes to the
-phone. Then only F11 (fullscreen) and Ctrl+Q stay local.
+--control, over USB debugging (adb), the fallback when Miracast input isn't
+there. Clicks and drags become taps and swipes, right-click is Back,
+middle-click Home, the wheel scrolls, a touchpad pinch or rotate (or Ctrl +
+wheel) becomes two fingers (Miracast input only), typing goes to the phone. Then only F11 (fullscreen) and Ctrl+Q stay local.
 """
 import argparse
+import math
 import os
 import signal
 import sys
@@ -565,10 +567,49 @@ class PlayerApp(Gtk.Application):
                                            | Gtk.EventControllerScrollFlags.DISCRETE)
         scroll.connect("scroll", self.on_scroll)
         widget.add_controller(scroll)
+        # touchpad pinch and rotate -> two fingers on the phone (Miracast input only)
+        zoom, rotate = Gtk.GestureZoom(), Gtk.GestureRotate()
+        zoom.group(rotate)
+        zoom.connect("begin", self.on_pinch_begin)
+        rotate.connect("begin", self.on_pinch_begin)
+        zoom.connect("scale-changed", lambda g, scale: self.on_pinch(scale=scale))
+        rotate.connect("angle-changed", lambda g, angle, _d: self.on_pinch(angle=angle))
+        zoom.connect("end", self.on_pinch_end)
+        rotate.connect("end", self.on_pinch_end)
+        zoom.connect("cancel", self.on_pinch_end)
+        rotate.connect("cancel", self.on_pinch_end)
+        widget.add_controller(zoom)
+        widget.add_controller(rotate)
+        self._pinch = self._wheel = None
+        if os.environ.get("CASTD_INPUT_DEBUG"):  # testing: log pointer and touchpad gestures
+            self._add_input_debug(widget)
         motion = Gtk.EventControllerMotion()  # where the wheel scrolls
         motion.connect("motion", lambda c, x, y: setattr(self, "_pointer", (x, y)))
         widget.add_controller(motion)
         self._drag_start = None
+
+    def _add_input_debug(self, widget):
+        last = [0.0]
+
+        def motion(_c, x, y):
+            if time.monotonic() - last[0] > 0.2:
+                last[0] = time.monotonic()
+                plog(f"debug: pointer at {x:.0f},{y:.0f} of "
+                     f"{widget.get_width()}x{widget.get_height()}")
+        m = Gtk.EventControllerMotion()
+        m.connect("enter", lambda c, x, y: plog(f"debug: pointer entered at {x:.0f},{y:.0f}"))
+        m.connect("motion", motion)
+        widget.add_controller(m)
+        legacy = Gtk.EventControllerLegacy()
+
+        def event(_c, ev):
+            t = ev.get_event_type()
+            if t in (Gdk.EventType.TOUCHPAD_PINCH, Gdk.EventType.TOUCHPAD_SWIPE):
+                plog(f"debug: {t.value_nick} {ev.get_gesture_phase().value_nick} "
+                     f"fingers={ev.get_n_fingers()} scale={ev.get_pinch_scale():.2f}")
+            return False
+        legacy.connect("event", event)
+        widget.add_controller(legacy)
 
     def video_size(self):
         paintable = self.picture.get_paintable()
@@ -630,10 +671,85 @@ class PlayerApp(Gtk.Application):
                 return backend
         return None
 
+    def finger_backend(self):
+        """The backend that can put several fingers down: Miracast input."""
+        ctl = self.ctl()
+        return ctl if ctl and hasattr(ctl, "fingers") else None
+
+    def _two_fingers(self, x, y):
+        box = self.picture.crop_px()
+        point = self.to_video(x, y, clamp=True)
+        return control.TwoFingers(point, box) if box and point else None
+
+    def on_pinch_begin(self, gesture, _seq):
+        if self._pinch:
+            return
+        ctl = self.finger_backend()
+        kind = type(gesture).__name__
+        if not ctl or self.focus_click():
+            plog(f"pinch ({kind}) not sent: "
+                 + ("no Miracast input" if not ctl else "window was not active yet"))
+            return
+        ok, x, y = gesture.get_bounding_box_center()
+        if not ok:
+            x, y = getattr(self, "_pointer", (0, 0))
+        fingers = self._two_fingers(x, y)
+        if not fingers:
+            plog(f"pinch ({kind}) not sent: no picture yet")
+            return
+        self._pinch = {"ctl": ctl, "fingers": fingers, "scale": 1.0, "angle": 0.0, "moves": 0}
+        plog(f"pinch ({kind}): two fingers down at {fingers.points()}")
+        ctl.fingers("down", fingers.points())
+
+    def on_pinch(self, scale=None, angle=None):
+        p = self._pinch
+        if not p:
+            return
+        if scale is not None:
+            p["scale"] = scale
+        if angle is not None:
+            # GestureRotate's angle is absolute; count from where it began
+            p.setdefault("angle0", angle)
+            p["angle"] = angle - p["angle0"]
+        p["moves"] += 1
+        p["ctl"].fingers("move", p["fingers"].points(p["scale"], p["angle"]))
+
+    def on_pinch_end(self, _gesture, _seq):
+        p, self._pinch = self._pinch, None
+        if p:
+            p["ctl"].fingers("up", p["fingers"].points(p["scale"], p["angle"]))
+            plog(f"pinch: lifted after {p['moves']} moves, scale {p['scale']:.2f}, "
+                 f"turned {math.degrees(p['angle']):.0f} degrees")
+
+    def wheel_pinch(self, dy):
+        now = time.monotonic()
+        if self._wheel and self._wheel.send.__self__ is not self.finger_backend():
+            self._wheel = None  # control changed under it
+        if not self._wheel:
+            fingers = self._two_fingers(*getattr(self, "_pointer", (0, 0)))
+            if not fingers or self._pinch:
+                return
+            self._wheel = control.WheelPinch(fingers, self.finger_backend().fingers, now)
+
+            def tick():
+                w = self._wheel
+                if w and w.tick(time.monotonic()):
+                    return True
+                if w is self._wheel:
+                    self._wheel = None
+                return False
+            GLib.timeout_add(round(control.WheelPinch.TICK * 1000), tick)
+        self._wheel.notch(dy, now)
+
     def on_scroll(self, ctl_, dx, dy):
         ctl = self.ctl()
         if not ctl:
             return False
+        state = ctl_.get_current_event_state()
+        if state & Gdk.ModifierType.CONTROL_MASK and dy and self.finger_backend():
+            # Ctrl + wheel: pinch zoom, for a mouse (up = zoom in)
+            self.wheel_pinch(dy)
+            return True
         x, y = getattr(self, "_pointer", (0, 0))
         point = self.to_video(x, y, clamp=True) or (0, 0)
         ctl.set_frame(*self.video_size())
