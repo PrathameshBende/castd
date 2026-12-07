@@ -2,7 +2,8 @@
 # Miracast input, so castd controls it over USB debugging. With UIBC_TOO=1 the
 # phone takes both: Miracast input must win, adb only does Home. tools/fakeadb/adb plays
 # a 1220x2712 phone and logs every `input` command; a synthetic mouse and keyboard
-# use the fullscreen window (1280x720 video 40 px below the top of 1280x800).
+# use the fullscreen window (1280x800: the upright 324x720 screen, cropped out of
+# the 1280x720 stream, fills its height).
 
 if [[ "${UIBC_TOO:-}" == 1 ]]; then
   uibc_on() { grep -q "phone control: connected to 127.0.0.1:17239" "$OUT/daemon.log"; }
@@ -53,8 +54,11 @@ if [[ "${UIBC_TOO:-}" == 1 ]]; then
   echo "phone control: Miracast input used although USB debugging works too; Home via adb"
   return 0 2>/dev/null || exit 0
 fi
+# the drag starts 140 px below the centre: further down the phone when the window
+# shows the whole 1280x720 frame (DELAY=1 draws timing squares over the bars)
+start=1831; grep -q "phone screen fills 324x720" "$OUT/daemon.log" || start=1883
 want=("input motionevent DOWN 610 1356" "input motionevent UP 610 1356"
-      "input motionevent DOWN 610 1883" "input motionevent MOVE 610 1" "input motionevent UP 610 1"
+      "input motionevent DOWN 610 $start" "input motionevent MOVE 610 1" "input motionevent UP 610 1"
       "input keyevent 4" "input keyevent 3" "input swipe 610 1356 610 "
       "input text h" "input text i" "input keyevent 66"
       "input motionevent DOWN 1356 610" "input motionevent UP 1356 610")

@@ -206,8 +206,7 @@ elif [[ "${RECORD:-}" == 1 ]]; then
 elif [[ "${CONTROL:-}" == adb ]]; then  # no Miracast input: castd falls back to adb
   MODE=720p30; DURATION=$(( DURATION > 30 ? DURATION : 30 ))
   giveup+=(--aspect 1220:2712)
-  # UIBC_TOO=1: the phone also takes Miracast input (Xiaomi HyperOS takes it, then
-  # ignores it); with USB debugging set up, castd must still use adb
+  # UIBC_TOO=1: the phone also takes Miracast input, which castd must then prefer
   [[ "${UIBC_TOO:-}" == 1 ]] && giveup+=(--uibc 17239)
 fi
 python3 "$REPO/tools/dummy_phone.py" --port "$RTSP_PORT" --mode "$MODE" "${giveup[@]}" \
@@ -240,6 +239,12 @@ if [[ "$ANSWER" == decline ]]; then
 fi
 
 wait_for 20 state_is mirroring || fail "never reached mirroring (state $(prop State))"
+
+if [[ "${TABLET:-}" == 1 ]]; then  # the window takes the 16:10 screen's shape, no bars
+  shaped() { grep -q "phone screen fills 1728x1080 of the 1920x1080 stream; window now" "$OUT/daemon.log"; }
+  wait_for 8 shaped || fail "the window did not take the tablet's 16:10 shape"
+  echo "window: shaped to the tablet's 16:10 screen ($(grep -o "window now [0-9x]*" "$OUT/daemon.log" | tail -1))"
+fi
 
 if [[ "${RADIO:-}" == 1 ]]; then
   radio() { gdbus call --session --dest local.castd --object-path /local/castd \

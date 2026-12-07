@@ -115,9 +115,8 @@ class Sender:
             "openh264enc": "",
         }[venc]
         desc = (
-            f"videotestsrc is-live=true pattern=ball "
-            + self._picture(width, height, fps, aspect) +
-            "! timeoverlay font-desc=\"Sans 48\" halignment=center valignment=center "
+            f"videotestsrc is-live=true pattern=ball {self._background(aspect)}"
+            + self._picture(width, height, fps, aspect)
             + ("! videoconvert ! cairooverlay name=code " if clock_code else "")
             + f"! videoconvert ! {venc} name=venc {venc_opts} "
             "! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 "
@@ -135,17 +134,25 @@ class Sender:
         self.encoder = venc
 
     @staticmethod
+    def _background(aspect):
+        """A pillarboxed screen gets a grey background, so castd can tell the
+        black bars from the screen (a real screen is rarely black edge to edge)."""
+        return "background-color=0xff505050 " if aspect else ""
+
+    @staticmethod
     def _picture(width, height, fps, aspect):
         """Caps for the test picture; a tablet's 16:10 screen is pillarboxed into
         the 16:9 stream, as a real tablet does."""
+        clock = "! timeoverlay font-desc=\"Sans 48\" halignment=center valignment=center "
         if not aspect:
-            return f"! video/x-raw,width={width},height={height},framerate={fps}/1 "
+            return f"! video/x-raw,width={width},height={height},framerate={fps}/1 {clock}"
         aw, ah = (int(x) for x in aspect.split(":"))
         inner = int(height * aw / ah) // 2 * 2
         side = max(0, (width - inner) // 2)
         # CPU-bound: the dummy keeps up at 30 fps; at 1080p60 it falls behind
         # real time (late frames get dropped by castd, correctly).
-        return (f"! video/x-raw,width={inner},height={height},framerate={fps}/1 "
+        # the clock is drawn on the screen, before the bars: a phone never draws on them
+        return (f"! video/x-raw,width={inner},height={height},framerate={fps}/1 {clock}"
                 f"! videobox left=-{side} right=-{width - inner - side} fill=black ")
 
     def start(self):
@@ -174,9 +181,9 @@ class LpcmSender:
             "openh264enc": "",
         }[venc]
         desc = (
-            "videotestsrc is-live=true pattern=ball " + Sender._picture(width, height, fps, aspect)
-            + "! timeoverlay font-desc=\"Sans 48\" halignment=center valignment=center "
-            f"! videoconvert ! {venc} name=venc {venc_opts} "
+            f"videotestsrc is-live=true pattern=ball {Sender._background(aspect)}"
+            + Sender._picture(width, height, fps, aspect)
+            + f"! videoconvert ! {venc} name=venc {venc_opts} "
             "! video/x-h264,profile=constrained-baseline ! h264parse config-interval=-1 "
             "! video/x-h264,stream-format=byte-stream,alignment=au "
             "! appsink name=v sync=false max-buffers=60 "

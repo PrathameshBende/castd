@@ -16,7 +16,8 @@ import gi
 
 gi.require_version("Gst", "1.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import GLib, Gst, Gtk  # noqa: E402
+gi.require_version("Graphene", "1.0")
+from gi.repository import GLib, Graphene, Gst, Gtk  # noqa: E402
 
 
 def _user_dir(kind, fallback, sub):
@@ -41,8 +42,9 @@ def recording_path(title):
                                   "Screencasts"), _stamp(title) + ".ts")
 
 
-def save_screenshot(paintable, renderer, path):
-    """Render the paintable's current frame at its own size into a PNG.
+def save_screenshot(paintable, renderer, path, crop=None):
+    """Render the paintable's current frame at its own size into a PNG, only the
+    part crop=(x, y, w, h) (the phone's screen without the black bars) if given.
     Returns (width, height) or None when there is no picture yet."""
     w, h = paintable.get_intrinsic_width(), paintable.get_intrinsic_height()
     if w <= 0 or h <= 0:
@@ -52,10 +54,11 @@ def save_screenshot(paintable, renderer, path):
     node = snap.to_node()
     if node is None:
         return None
-    texture = renderer.render_texture(node, None)
+    x, y, cw, ch = [round(v) for v in crop] if crop else (0, 0, w, h)
+    texture = renderer.render_texture(node, Graphene.Rect().init(x, y, cw, ch))
     if not texture.save_to_png(path):
         return None
-    return w, h
+    return cw, ch
 
 
 class Recorder:

@@ -25,9 +25,10 @@ import gi
 gi.require_version("Gst", "1.0")
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gst, Gtk  # noqa: E402
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, Gio, GLib, Graphene, Gst, Gtk  # noqa: E402
 
-from . import capture, control, wfd  # noqa: E402
+from . import capture, control, frame_box, wfd  # noqa: E402
 
 try:  # GLib >= 2.82 moved this; the old name still works but warns
     from gi.repository import GLibUnix  # noqa: E402
@@ -45,6 +46,7 @@ VIDEO_DECODERS = ("nvh264dec", "vah264dec", "avdec_h264", "openh264dec")
 # Show each frame as soon as it is decoded: by default NVDEC holds a few frames back
 # for smoother pipelining.
 DECODER_OPTIONS = {"nvh264dec": "max-display-delay=0"}
+BOX_W, BOX_H = 384, 216  # grey copy for finding the phone's screen in the frame
 FOCUS_CLICK_S = 0.3      # a click this soon after the window came to the front only focuses it
 LOW_DELAY_SLACK_MS = 40  # see PlayerApp.update_low_delay
 AUDIO_DECODERS = ("fdkaacdec", "avdec_aac", "faad")
@@ -99,7 +101,15 @@ def build_pipeline(port, latency_ms, video_sink, gl=True, sync=True, audio="aac"
         # with "demux. !": the demuxer creates its pads in stream order, so a
         # plain "demux." sometimes wired the audio pad into the video branch.
         f"queue name=vqueue max-size-buffers=0 max-size-time=0 ! h264parse ! {vdec} {DECODER_OPTIONS.get(vdec, '')} "
-        f"! {convert} name=vtail "
+        f"! {convert} ! tee name=vtail "
+        # A small grey copy, 4 times a second, for finding the phone's screen inside
+        # the frame (castd/frame_box.py). Leaky and unsynced: it never holds up video.
+        "vtail. ! queue leaky=downstream max-size-buffers=1 "
+        "! videorate drop-only=true max-rate=4 "
+        + ("! gldownload " if gl else "")
+        + f"! videoscale ! videoconvert ! video/x-raw,format=GRAY8,width={BOX_W},height={BOX_H} "
+        "! appsink name=boxsink sync=false async=false max-buffers=1 drop=true "
+        "emit-signals=true "
     )
     if adec:
         if Gst.ElementFactory.find("pulsesink"):
@@ -177,6 +187,54 @@ def plog(msg):
     print(f"castd-player: {msg}", flush=True)
 
 
+class CastView(Gtk.Widget):
+    """Shows the phone's screen: the video cropped to where the phone put its
+    screen (crop, as fractions of the frame), scaled to fit and centred."""
+
+    def __init__(self, paintable):
+        super().__init__()
+        self.paintable = paintable
+        self.crop = None  # (x, y, w, h) fractions of the frame; None = whole frame
+        paintable.connect("invalidate-contents", lambda *_: self.queue_draw())
+        paintable.connect("invalidate-size", lambda *_: self.queue_draw())
+
+    def get_paintable(self):
+        return self.paintable
+
+    def do_measure(self, _orientation, _for_size):
+        return 1, 1, -1, -1  # any size: the window may shrink to the phone's shape
+
+    def crop_px(self):
+        """The shown part of the frame in frame pixels (x, y, w, h), or None."""
+        vw, vh = self.paintable.get_intrinsic_width(), self.paintable.get_intrinsic_height()
+        if vw <= 0 or vh <= 0:
+            return None
+        fx, fy, fw, fh = self.crop or (0, 0, 1, 1)
+        return fx * vw, fy * vh, fw * vw, fh * vh
+
+    def placement(self):
+        """(crop rect in frame pixels, scale, x offset, y offset) in the widget."""
+        c = self.crop_px()
+        w, h = self.get_width(), self.get_height()
+        if not c or w <= 0 or h <= 0:
+            return None
+        s = min(w / c[2], h / c[3])
+        return c, s, (w - c[2] * s) / 2, (h - c[3] * s) / 2
+
+    def do_snapshot(self, snap):
+        p = self.placement()
+        if not p:
+            return
+        (cx, cy, cw, ch), s, ox, oy = p
+        vw, vh = self.paintable.get_intrinsic_width(), self.paintable.get_intrinsic_height()
+        snap.push_clip(Graphene.Rect().init(ox, oy, cw * s, ch * s))
+        snap.save()
+        snap.translate(Graphene.Point().init(ox - cx * s, oy - cy * s))
+        self.paintable.snapshot(snap, vw * s, vh * s)
+        snap.restore()
+        snap.pop()
+
+
 class PlayerApp(Gtk.Application):
     def __init__(self, args):
         super().__init__(application_id="local.castd.Player",
@@ -215,8 +273,9 @@ class PlayerApp(Gtk.Application):
         win.add_css_class("castd-player")
         win.set_default_size(960, 540)
         overlay = Gtk.Overlay()
-        picture = Gtk.Picture(paintable=sink.get_property("paintable"))
-        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        picture = CastView(sink.get_property("paintable"))
+        picture.set_hexpand(True)
+        picture.set_vexpand(True)
         overlay.set_child(picture)
         self.picture = picture
         self.hint = Gtk.Label(label=f"Waiting for video from {self.args.title}…")
@@ -265,6 +324,10 @@ class PlayerApp(Gtk.Application):
         sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self.on_first_frame)
         self.pipeline.set_state(Gst.State.PLAYING)
         self.recorder = capture.Recorder(self.pipeline, log=plog)
+        self._box_tracker = None  # made with the first frame (needs the stream's size)
+        boxsink = self.pipeline.get_by_name("boxsink")
+        if boxsink:
+            boxsink.connect("new-sample", self.on_box_sample)
         self.audio = {"in": 0, "overruns": 0, "late": 0, "n": 0, "min": None, "max": None}
         aq = self.pipeline.get_by_name("aqueue")
         if aq:
@@ -376,11 +439,77 @@ class PlayerApp(Gtk.Application):
                                  f"right-click: Back{extra} · F11: fullscreen")
         return True
 
+    # ---- the phone's shape -------------------------------------------------------------
+    def on_box_sample(self, sink):
+        """(streaming thread) Where is the phone's screen in this frame?"""
+        sample = sink.emit("pull-sample")
+        caps = self.pipeline.get_by_name("vtail").get_static_pad("sink").get_current_caps() \
+            if self.pipeline else None
+        if not sample or not caps:
+            return Gst.FlowReturn.OK
+        st = caps.get_structure(0)
+        frame = (st.get_value("width"), st.get_value("height"))
+        buf = sample.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            gray = bytes(info.data)
+        finally:
+            buf.unmap(info)
+        if len(gray) < BOX_W * BOX_H:
+            return Gst.FlowReturn.OK
+        dump = os.environ.get("CASTD_BOX_DUMP")  # debugging: what the detector sees
+        if dump:
+            with open(dump, "wb") as f:
+                f.write(b"P5 %d %d 255\n" % (BOX_W, BOX_H) + gray[:BOX_W * BOX_H])
+        t = self._box_tracker
+        if t is None or t.frame_size != frame:
+            t = self._box_tracker = frame_box.BoxTracker((BOX_W, BOX_H), frame)
+        new = t.feed(gray[:BOX_W * BOX_H])
+        if new:
+            GLib.idle_add(self.apply_box, new, frame)
+        return Gst.FlowReturn.OK
+
+    def apply_box(self, rect, frame):
+        x, y, w, h = rect
+        fw, fh = frame
+        self.picture.crop = None if (w, h) == (fw, fh) else (x / fw, y / fh, w / fw, h / fh)
+        self.picture.queue_draw()
+        size = self.fit_window(w / h)
+        plog(f"phone screen fills {w}x{h} of the {fw}x{fh} stream"
+             + (f"; window now {size[0]}x{size[1]}" if size else ""))
+        return False
+
+    def fit_window(self, aspect):
+        """Shape the window to the phone's screen, keeping its longer side (so a
+        turn of the phone swaps width and height), within the monitor."""
+        win = self.window
+        if win.is_fullscreen() or win.is_maximized():
+            return None
+        vw, vh = self.picture.get_width(), self.picture.get_height()
+        ww, wh = win.get_width(), win.get_height()
+        if vw <= 0 or vh <= 0:
+            return None
+        extra_w, extra_h = ww - vw, wh - vh   # title bar and borders
+        side = max(vw, vh)
+        nw, nh = (side, side / aspect) if aspect >= 1 else (side * aspect, side)
+        surface = win.get_surface()
+        monitor = surface and Gdk.Display.get_default().get_monitor_at_surface(surface)
+        if monitor:
+            g = monitor.get_geometry()
+            k = min(1.0, (g.width * 0.9 - extra_w) / nw, (g.height * 0.85 - extra_h) / nh)
+            nw, nh = nw * k, nh * k
+        size = (round(nw + extra_w), round(nh + extra_h))
+        win.set_default_size(*size)
+        return size
+
     # ---- screenshot / recording -------------------------------------------------------
     def take_screenshot(self):
         path = capture.screenshot_path(self.args.title)
         size = capture.save_screenshot(self.picture.get_paintable(),
-                                       self.window.get_renderer(), path)
+                                       self.window.get_renderer(), path,
+                                       crop=self.picture.crop_px())
         if size:
             plog(f"screenshot saved: {path} ({size[0]}x{size[1]})")
             self.show_status(f"Screenshot saved to {os.path.basename(os.path.dirname(path))}: "
@@ -449,14 +578,14 @@ class PlayerApp(Gtk.Application):
         """Window point -> pixel in the phone's video frame, or None outside it
         (the picture is letterboxed to keep the aspect ratio)."""
         vw, vh = self.video_size()
-        w, h = self.picture.get_width(), self.picture.get_height()
-        if vw <= 0 or vh <= 0 or w <= 0 or h <= 0:
+        p = self.picture.placement()
+        if not p:
             return None
-        scale = min(w / vw, h / vh)
-        vx = (x - (w - vw * scale) / 2) / scale
-        vy = (y - (h - vh * scale) / 2) / scale
-        if not clamp and not (0 <= vx < vw and 0 <= vy < vh):
+        (cx, cy, cw, ch), scale, ox, oy = p
+        vx, vy = cx + (x - ox) / scale, cy + (y - oy) / scale
+        if not clamp and not (cx <= vx < cx + cw and cy <= vy < cy + ch):
             return None
+        vx, vy = min(max(vx, cx), cx + cw - 1), min(max(vy, cy), cy + ch - 1)
         return (min(max(round(vx), 0), vw - 1), min(max(round(vy), 0), vh - 1))
 
     def focus_click(self):
